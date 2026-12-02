@@ -161,6 +161,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 @property (nonatomic, strong) UIButton *saveButton;
 @property (nonatomic, strong) NSMutableArray<NSString *> *statusLines;
 @property (nonatomic, assign) NSUInteger pingGeneration;
+@property (nonatomic, assign) double lastProbeTime;
 
 @end
 
@@ -227,6 +228,13 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 
 - (void)refreshStatuses {
     PPPSettings *settings = [PPPSettings shared];
+
+    // Throttle: opening/closing the panel repeatedly used to stack full proxy
+    // handshakes on background queues. Keep the previous results for 10s and
+    // let any in-flight completions still land (generation is NOT bumped).
+    double now = PPPMonotonicSeconds();
+    if (self.statusLines.count > 0 && (now - self.lastProbeTime) < 10.0) return;
+    self.lastProbeTime = now;
     NSUInteger generation = ++self.pingGeneration;
     NSInteger count = (NSInteger)settings.profiles.count;
 
@@ -523,7 +531,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
             return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
-                    @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录每个请求的最终耗时 / HTTP 状态 / 错误码、TCP 连接是否经代理、DNS 耗时，并识别 WebSocket 长连接（不再误报 5s/20s 卡顿）；排查完成后可关闭以省掉开销。\n点「连接统计」复制完整报告，内含「请求耗时」与「BSD socket 层覆盖率」结论：若 connect() 观测为 0，说明本 App 的网络栈绕过了低级重定向，代理仅由 NSURLSession 代理字典提供。",
+                    @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录请求最终结果（区分网络成功 / 4xx-5xx 业务错误 / -999 取消 / 结果未知）、TCP 连接是否经代理、DNS 耗时，并识别 WebSocket 长连接。\n⚠ 若出现闪退，先关闭此开关：它会同时停掉请求看门狗、连接观测、Ping 对照探测与启动诊断，只保留代理注入本身。\n点「连接统计」复制完整报告，内含「请求耗时」「本次判读」与「BSD socket 层覆盖率」结论。",
                     PPPFullVersionString()];
         default:
             return nil;

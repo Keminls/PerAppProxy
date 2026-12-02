@@ -67,13 +67,17 @@ typedef struct {
     NSUInteger sessionsCreated;
     NSUInteger dictReads;
 
-    /* NSURLSessionTask watchdog outcomes. */
+    /* NSURLSessionTask watchdog outcomes (network vs business vs cancelled). */
     NSUInteger requestsTracked;
     NSUInteger requestsLongLived;
     NSUInteger requestsFinished;
     NSUInteger requestsSucceeded;
     NSUInteger requestsFailed;
+    NSUInteger requestsHTTPErrors;
+    NSUInteger requestsCancelled;
+    NSUInteger requestsUnknown;
     NSUInteger requestsOver20s;
+    NSUInteger requestsTimed;       // non-long-lived results folded into the average
     double     requestTotalSeconds;
     double     requestMaxSeconds;
 } PPPStats;
@@ -287,22 +291,45 @@ void PPPLogRecordRequestStarted(BOOL longLived) {
     pthread_mutex_unlock(&g_lock);
 }
 
-void PPPLogRecordRequestFinished(NSString *host, NSString *method, BOOL success,
+static NSString *PPPOutcomeName(PPPRequestOutcome outcome) {
+    switch (outcome) {
+        case PPPRequestOutcomeSuccess:       return @"成功";
+        case PPPRequestOutcomeNetworkError:  return @"网络失败";
+        case PPPRequestOutcomeHTTPError:     return @"业务错误";
+        case PPPRequestOutcomeCancelled:     return @"已取消";
+        case PPPRequestOutcomeUnknown:       return @"结果未知";
+    }
+    return @"?";
+}
+
+void PPPLogRecordRequestFinished(NSString *host, NSString *method,
+                                 PPPRequestOutcome outcome, BOOL longLived,
                                  double seconds, NSInteger errorCode, NSString *detail) {
     NSString *entry = [NSString stringWithFormat:
         @"%@ %@ %@ · %.1fs · %@%@",
         PPPTimestamp(), method ?: @"GET", host ?: @"?", seconds,
-        success ? @"成功" : @"失败",
+        PPPOutcomeName(outcome),
         detail.length ? [NSString stringWithFormat:@" (%@)", detail] : @""];
     (void)errorCode;
 
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
     g_stats.requestsFinished++;
-    if (success) g_stats.requestsSucceeded++; else g_stats.requestsFailed++;
-    if (seconds >= 20.0) g_stats.requestsOver20s++;
-    g_stats.requestTotalSeconds += seconds;
-    if (seconds > g_stats.requestMaxSeconds) g_stats.requestMaxSeconds = seconds;
+    switch (outcome) {
+        case PPPRequestOutcomeSuccess:       g_stats.requestsSucceeded++; break;
+        case PPPRequestOutcomeNetworkError:  g_stats.requestsFailed++; break;
+        case PPPRequestOutcomeHTTPError:     g_stats.requestsHTTPErrors++; break;
+        case PPPRequestOutcomeCancelled:     g_stats.requestsCancelled++; break;
+        case PPPRequestOutcomeUnknown:       g_stats.requestsUnknown++; break;
+    }
+    // Long-lived WebSocket/stream tasks never "complete" on a useful timescale;
+    // folding their 60–90s lifetime into the average would be misleading.
+    if (!longLived) {
+        g_stats.requestsTimed++;
+        if (seconds >= 20.0) g_stats.requestsOver20s++;
+        g_stats.requestTotalSeconds += seconds;
+        if (seconds > g_stats.requestMaxSeconds) g_stats.requestMaxSeconds = seconds;
+    }
     [g_recentRequests insertObject:entry atIndex:0];
     if (g_recentRequests.count > kMaxRecentRequests) [g_recentRequests removeLastObject];
     pthread_mutex_unlock(&g_lock);
@@ -377,12 +404,12 @@ NSString *PPPLogDiagnosticsSummary(void) {
 
     double avg = s.timed ? (s.totalMs / (double)s.timed) : 0;
     double dnsAvg = s.dnsQueries ? (s.dnsTotalMs / (double)s.dnsQueries) : 0;
-    double reqAvg = s.requestsFinished
-        ? (s.requestTotalSeconds / (double)s.requestsFinished) : 0;
+    double reqAvg = s.requestsTimed
+        ? (s.requestTotalSeconds / (double)s.requestsTimed) : 0;
     return [NSString stringWithFormat:
             @"代理握手 %lu (成功 %lu / 失败 %lu, 均 %.0fms) · UDP阻断 %lu\n"
             @"观测连接 %lu (经代理 %lu / 直连 %lu / 失败 %lu) · DNS %lu 次 · 会话 %lu · 抑制 %lu\n"
-            @"请求 %lu (成功 %lu / 失败 %lu / >20s %lu, 均 %.1fs, 最慢 %.1fs)",
+            @"请求 %lu (网络成功 %lu / 网络失败 %lu / 业务错误 %lu / 取消 %lu / >20s %lu, 均 %.1fs, 最慢 %.1fs)",
             (unsigned long)s.total, (unsigned long)s.success, (unsigned long)s.failure, avg,
             (unsigned long)s.quicBlocked,
             (unsigned long)s.observed, (unsigned long)s.observedViaProxy,
@@ -390,7 +417,8 @@ NSString *PPPLogDiagnosticsSummary(void) {
             (unsigned long)s.dnsQueries,
             (unsigned long)s.sessionsCreated, (unsigned long)suppressed,
             (unsigned long)s.requestsTracked, (unsigned long)s.requestsSucceeded,
-            (unsigned long)s.requestsFailed, (unsigned long)s.requestsOver20s,
+            (unsigned long)s.requestsFailed, (unsigned long)s.requestsHTTPErrors,
+            (unsigned long)s.requestsCancelled, (unsigned long)s.requestsOver20s,
             reqAvg, s.requestMaxSeconds];
 }
 
@@ -430,16 +458,31 @@ NSString *PPPLogDiagnosticsReport(void) {
     [report appendFormat:@"日志缓冲    %lu 条，抑制 %lu 条\n",
      (unsigned long)buffered, (unsigned long)suppressed];
 
-    double reqAvg = s.requestsFinished
-        ? (s.requestTotalSeconds / (double)s.requestsFinished) : 0;
+    double reqAvg = s.requestsTimed
+        ? (s.requestTotalSeconds / (double)s.requestsTimed) : 0;
     [report appendString:@"\n── 请求耗时（NSURLSessionTask 级，含最终结果）──\n"];
     [report appendFormat:@"追踪请求    %lu（其中长连接/WebSocket %lu）\n",
      (unsigned long)s.requestsTracked, (unsigned long)s.requestsLongLived];
-    [report appendFormat:@"已完成      %lu · 成功 %lu · 失败 %lu · 超过20秒 %lu\n",
-     (unsigned long)s.requestsFinished, (unsigned long)s.requestsSucceeded,
-     (unsigned long)s.requestsFailed, (unsigned long)s.requestsOver20s];
-    [report appendFormat:@"耗时        平均 %.1f s / 最慢 %.1f s\n",
+    [report appendFormat:@"已完成      %lu\n", (unsigned long)s.requestsFinished];
+    [report appendFormat:@"  网络成功  %lu（含 WebSocket 101 / 2xx / 3xx）\n",
+     (unsigned long)s.requestsSucceeded];
+    [report appendFormat:@"  网络失败  %lu（NSError 非取消 / 90s 超时未返回）\n",
+     (unsigned long)s.requestsFailed];
+    [report appendFormat:@"  业务错误  %lu（HTTP 4xx/5xx，网络是通的，不计入故障）\n",
+     (unsigned long)s.requestsHTTPErrors];
+    [report appendFormat:@"  主动取消  %lu（-999）· 结果未知 %lu（task 已释放）· 超过20秒 %lu\n",
+     (unsigned long)s.requestsCancelled, (unsigned long)s.requestsUnknown,
+     (unsigned long)s.requestsOver20s];
+    [report appendFormat:@"耗时        平均 %.1f s / 最慢 %.1f s（长连接不计入）\n",
      reqAvg, s.requestMaxSeconds];
+    if (s.requestsFinished > 0) {
+        if (s.requestsOver20s == 0 && s.requestsFailed == 0) {
+            [report appendString:@"本次判读    未发现 >20s 请求或网络失败 → 本次运行链路健康，卡顿未复现\n"];
+        } else {
+            [report appendFormat:@"本次判读    发现 %lu 个 >20s 请求 / %lu 个网络失败 → 对照下方明细与代理服务端日志\n",
+             (unsigned long)s.requestsOver20s, (unsigned long)s.requestsFailed];
+        }
+    }
     [report appendString:@"最近请求结果：\n"];
     if (requests.count == 0) {
         [report appendString:@"  （无 —— 若为空，说明 -resume 未命中或观测开关已关闭）\n"];

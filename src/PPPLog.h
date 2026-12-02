@@ -61,14 +61,29 @@ FOUNDATION_EXPORT void PPPLogRecordProxyDictionaryRead(void);
 #pragma mark - Request outcome accounting (NSURLSessionTask level)
 
 /**
+ * Keep "network reached the server" separate from "the app cancelled" and
+ * "the server returned a 4xx/5xx". Treating all of them as "failed" made an
+ * otherwise healthy run look broken.
+ */
+typedef NS_ENUM(NSUInteger, PPPRequestOutcome) {
+    PPPRequestOutcomeSuccess = 0,   // 1xx (incl. WebSocket 101) / 2xx / 3xx / no error
+    PPPRequestOutcomeNetworkError,  // NSError other than cancellation, or 90s timeout
+    PPPRequestOutcomeHTTPError,     // 4xx / 5xx: network is fine, app/server rejected it
+    PPPRequestOutcomeCancelled,     // NSURLErrorCancelled (-999)
+    PPPRequestOutcomeUnknown,       // task deallocated before we could read the result
+};
+
+/**
  * A request was started and is being tracked by the watchdog. longLived marks
  * WebSocket / streaming tasks which legitimately stay Running forever.
  */
 FOUNDATION_EXPORT void PPPLogRecordRequestStarted(BOOL longLived);
 
-/** A tracked request reached a terminal state (or the 90s observation cap). */
+/** A tracked request reached a terminal state (or the 90s observation cap).
+ *  longLived results are excluded from the latency average. */
 FOUNDATION_EXPORT void PPPLogRecordRequestFinished(NSString *host, NSString *method,
-                                                   BOOL success, double seconds,
+                                                   PPPRequestOutcome outcome,
+                                                   BOOL longLived, double seconds,
                                                    NSInteger errorCode,
                                                    NSString * _Nullable detail);
 

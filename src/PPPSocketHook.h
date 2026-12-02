@@ -39,6 +39,11 @@ FOUNDATION_EXPORT void PPPSocketHookInvalidateCache(void);
  * (set it to the host that feels slow, e.g. api.twitter.com). If the baseline
  * is 10 ms but the comparison target takes seconds, the delay is on the proxy
  * server's routing/upstream for that host, not in this dylib.
+ *
+ * When「深度连接观测」is OFF the comparison probe is skipped (single baseline
+ * probe only) so diagnostics can be disabled instantly if anything misbehaves.
+ * The whole background block is @try/@catch protected and always invokes the
+ * completion, so an exception can never terminate the host app.
  * milliseconds < 0 means failure; detail carries both results.
  */
 FOUNDATION_EXPORT void PPPMeasureProxyLatency(PPPProxyProfile *profile,

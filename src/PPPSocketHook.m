@@ -858,40 +858,76 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile, NSString *probeHost,
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
-            NSInteger baseMs = -1;
-            NSString *baseFail = PPPProbeOnce(p, baseline, &baseMs);
+            // An uncaught ObjC exception inside a GCD block terminates the
+            // process. Everything here touches NSString / NSData / logging,
+            // so isolate it and always deliver a completion.
+            @try {
+                // When diagnostics are switched off, fall back to ONE probe so
+                // the panel stays responsive and no extra network work runs.
+                BOOL compareEnabled = [PPPRuntimeConfig current].observationEnabled;
+                NSString *target = compareEnabled ? compare : baseline;
 
-            BOOL same = ([compare caseInsensitiveCompare:baseline] == NSOrderedSame);
-            NSInteger cmpMs = baseMs;
-            NSString *cmpFail = baseFail;
-            if (!same) cmpFail = PPPProbeOnce(p, compare, &cmpMs);
+                NSInteger baseMs = -1;
+                NSString *baseFail = PPPProbeOnce(p, baseline, &baseMs);
 
-            NSString *address = [NSString stringWithFormat:@"%@:%ld",
-                                 PPPTrimmedHost(p.host, @"?"), (long)p.port];
-            NSString *baseText = baseFail
-                ? [NSString stringWithFormat:@"失败: %@", baseFail]
-                : [NSString stringWithFormat:@"%ld ms", (long)baseMs];
-            NSString *cmpText = cmpFail
-                ? [NSString stringWithFormat:@"失败: %@", cmpFail]
-                : [NSString stringWithFormat:@"%ld ms", (long)cmpMs];
+                BOOL same = ([target caseInsensitiveCompare:baseline] == NSOrderedSame);
+                NSInteger cmpMs = baseMs;
+                NSString *cmpFail = baseFail;
+                if (!same) cmpFail = PPPProbeOnce(p, target, &cmpMs);
 
-            PPPLogWrite(baseFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
-                        @"[基准] %@ %@ → %@ %@", p.typeName, address, baseline, baseText);
-            if (!same) {
-                PPPLogWrite(cmpFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
-                            @"[对照] %@ %@ → %@ %@", p.typeName, address, compare, cmpText);
-                PPPLogWrite(PPPLogLevelInfo, @"ping",
-                            @"对比: 基准 %@ / 对照 %@ —— 差异大说明代理服务端对 %@ 的分流/出口慢，而非插件注入问题",
-                            baseText, cmpText, compare);
+                NSString *address = [NSString stringWithFormat:@"%@:%ld",
+                                     PPPTrimmedHost(p.host, @"?"), (long)p.port];
+                NSString *baseText = baseFail
+                    ? [NSString stringWithFormat:@"失败: %@", baseFail]
+                    : [NSString stringWithFormat:@"%ld ms", (long)baseMs];
+                NSString *cmpText = cmpFail
+                    ? [NSString stringWithFormat:@"失败: %@", cmpFail]
+                    : [NSString stringWithFormat:@"%ld ms", (long)cmpMs];
+
+                PPPLogWrite(baseFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
+                            @"[基准] %@ %@ → %@ %@", p.typeName, address, baseline, baseText);
+                if (!same) {
+                    PPPLogWrite(cmpFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
+                                @"[对照] %@ %@ → %@ %@", p.typeName, address, target, cmpText);
+
+                    NSString *verdict;
+                    if (cmpFail && !baseFail) {
+                        verdict = [NSString stringWithFormat:
+                            @"对照 %@ 握手失败/超时而基准正常 → 代理服务端对该域名的分流或出口有问题",
+                            target];
+                    } else if (baseFail && !cmpFail) {
+                        verdict = @"基准失败但对照正常 → 检查基准域名规则，或代理服务端状态波动";
+                    } else if (baseFail && cmpFail) {
+                        verdict = @"两个目标都失败 → 代理本身不可达，检查地址 / 端口 / 认证";
+                    } else {
+                        long long diff = (long long)baseMs - (long long)cmpMs;
+                        if (diff < 0) diff = -diff;
+                        BOOL slow = diff >= 1000 || (baseMs > 0 && cmpMs >= baseMs * 5);
+                        verdict = slow
+                            ? [NSString stringWithFormat:
+                                @"差异 %lld ms，对照 %@ 明显更慢 → 优先检查代理服务端对该域名的分流规则 / 节点",
+                                diff, target]
+                            : [NSString stringWithFormat:
+                                @"两者都很快（差 %lld ms）→ 代理服务端分流正常，本层未发现瓶颈；若 App 仍异常，问题在会话状态、长连接或目标服务端，而非代理握手",
+                                diff];
+                    }
+                    PPPLogWrite(PPPLogLevelInfo, @"ping",
+                                @"对比: 基准 %@ / 对照 %@ —— %@", baseText, cmpText, verdict);
+                }
+
+                BOOL reachable = (cmpFail == nil);
+                NSString *detail = same
+                    ? [NSString stringWithFormat:@"%@ %@", baseline, cmpText]
+                    : [NSString stringWithFormat:@"基准 %@ %@ / 对照 %@ %@",
+                       baseline, baseText, target, cmpText];
+                NSInteger ms = cmpMs;
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(ms, reachable, detail); });
+            } @catch (NSException *exception) {
+                PPPLogWrite(PPPLogLevelError, @"ping", @"延迟探测异常: %@", exception.reason ?: @"unknown");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(-1, NO, @"探测内部异常（已安全降级）");
+                });
             }
-
-            BOOL reachable = (cmpFail == nil);
-            NSString *detail = same
-                ? [NSString stringWithFormat:@"%@ %@", baseline, cmpText]
-                : [NSString stringWithFormat:@"基准 %@ %@ / 对照 %@ %@",
-                   baseline, baseText, compare, cmpText];
-            NSInteger ms = cmpMs;
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(ms, reachable, detail); });
         }
     });
 }

@@ -112,31 +112,17 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 /**
  * Times NSURLSessionTask requests and records their OUTCOME. This is the only
  * diagnostics channel that works for apps whose TCP stack bypasses our BSD
- * connect() hook (X / CFNetwork / Network.framework): the proxy dictionary is
- * injected correctly, but a request can still take ~20s if the proxy's
- * upstream node for that host is slow.
+ * connect() hook (X / CFNetwork / Network.framework).
  *
- * The watchdog never alters a request. All ObjC access is @try/@catch
- * protected and it keeps a weak reference, so it cannot extend task lifetime
- * or crash the host app. A shared token makes sure exactly one checkpoint
- * writes the final result.
+ * CRASH-SAFETY (dev.18): dev.17 scheduled 12 concurrent dispatch_after blocks
+ * per request, each reading NSURLSessionTask properties from a background
+ * queue, plus a custom @synchronized token. That was the largest new surface
+ * in the build that started crashing. Now there is exactly ONE outstanding
+ * block per request (a self-rescheduling 0.5s chain) and task properties are
+ * read once, only when the chain terminates. A __weak reference ensures we
+ * never extend the task's lifetime, and every ObjC access is @try/@catch
+ * protected.
  */
-@interface PPPWatchdogToken : NSObject
-- (BOOL)claimFinish;
-@end
-
-@implementation PPPWatchdogToken {
-    BOOL _finished;
-}
-- (BOOL)claimFinish {
-    @synchronized(self) {
-        if (_finished) return NO;
-        _finished = YES;
-        return YES;
-    }
-}
-@end
-
 /** WebSocket / streaming tasks stay Running by design: never flag them slow. */
 static BOOL PPPRequestIsLongLived(NSURLRequest *request, NSString *host,
                                   NSURLSessionTask *task) {
@@ -155,8 +141,10 @@ static BOOL PPPRequestIsLongLived(NSURLRequest *request, NSString *host,
     return NO;
 }
 
+/** Literal NSURLError codes: stable across SDKs, no header-version dependency. */
 static NSString *PPPURLErrorDescription(NSInteger code) {
     switch (code) {
+        case -999:  return @"主动取消(NSURLErrorCancelled)";
         case -1001: return @"请求超时(NSURLErrorTimedOut)";
         case -1003: return @"DNS/找不到主机(CannotFindHost)";
         case -1004: return @"无法连接到主机(CannotConnectToHost)";
@@ -168,45 +156,69 @@ static NSString *PPPURLErrorDescription(NSInteger code) {
     }
 }
 
+/** Classify the final result. HTTP 101 / 4xx / -999 are NOT network failures. */
 static void PPPFinishRequest(NSURLSessionTask *task, NSString *method, NSString *host,
-                             BOOL longLived, double seconds, PPPWatchdogToken *token,
-                             BOOL observationCap) {
-    if (![token claimFinish]) return;
+                             BOOL longLived, double seconds, BOOL observationCap) {
     @try {
-        NSError *error = task ? task.error : nil;
+        NSError *error = nil;
         NSInteger status = 0;
-        id response = task ? task.response : nil;
-        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-            status = [(NSHTTPURLResponse *)response statusCode];
+        long long received = 0;
+        if (task) {
+            error = task.error;
+            id response = task.response;
+            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                status = [(NSHTTPURLResponse *)response statusCode];
+            }
+            received = (long long)task.countOfBytesReceived;
         }
-        long long received = task ? (long long)task.countOfBytesReceived : 0;
 
-        BOOL success = NO;
-        NSString *detail = nil;
+        PPPRequestOutcome outcome = PPPRequestOutcomeUnknown;
+        NSString *label = @"结果未知";
+        NSString *detail = @"未知结果";
+        PPPLogLevel level = PPPLogLevelDebug;
+
         if (!task) {
-            success = YES;
-            detail = @"任务已释放（按完成计）";
+            outcome = PPPRequestOutcomeUnknown;
+            label = @"结果未知"; detail = @"任务已释放，无法读取结果"; level = PPPLogLevelDebug;
         } else if (observationCap) {
-            success = longLived;   // a live WebSocket is normal, not a failure
-            detail = @"90s 仍未结束，已停止追踪";
+            if (longLived) {
+                outcome = PPPRequestOutcomeSuccess;
+                label = @"长连接在线"; detail = @">90s 仍在线，停止追踪（正常）"; level = PPPLogLevelDebug;
+            } else {
+                outcome = PPPRequestOutcomeNetworkError;
+                label = @"超时未返回"; detail = @"90s 仍未结束，已停止追踪"; level = PPPLogLevelWarning;
+            }
         } else if (error) {
             detail = [NSString stringWithFormat:@"%@ code=%ld",
                       PPPURLErrorDescription(error.code), (long)error.code];
+            if (error.code == -999) {   // NSURLErrorCancelled
+                outcome = PPPRequestOutcomeCancelled;
+                label = @"已取消"; level = PPPLogLevelDebug;
+            } else {
+                outcome = PPPRequestOutcomeNetworkError;
+                label = @"网络失败"; level = PPPLogLevelWarning;
+            }
+        } else if (status >= 400) {
+            outcome = PPPRequestOutcomeHTTPError;
+            label = @"业务错误响应";
+            detail = [NSString stringWithFormat:@"HTTP %ld（网络正常，服务端返回）", (long)status];
+            level = PPPLogLevelInfo;
         } else {
-            success = (status == 0 || (status >= 200 && status < 400));
-            detail = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+            // 1xx (WebSocket 101), 2xx, 3xx and status==0 all mean the network path worked.
+            outcome = PPPRequestOutcomeSuccess;
+            label = @"完成";
+            detail = status > 0
+                ? [NSString stringWithFormat:@"HTTP %ld", (long)status]
+                : @"无响应对象(按完成计)";
+            level = PPPLogLevelInfo;
         }
 
         NSString *bytes = received > 0
             ? [NSString stringWithFormat:@" · %lld B", received] : @"";
-        NSString *label = success ? @"完成"
-            : (observationCap ? @"结束追踪" : @"失败");
-        PPPLogLevel level = success ? PPPLogLevelInfo
-            : (observationCap && longLived ? PPPLogLevelDebug : PPPLogLevelWarning);
         PPPLogWrite(level, @"req", @"%@ %@ %@ · %.1fs · %@%@%@",
                     label, method, host, seconds, detail, bytes,
                     longLived ? @" [长连接]" : @"");
-        PPPLogRecordRequestFinished(host, method, success, seconds,
+        PPPLogRecordRequestFinished(host, method, outcome, longLived, seconds,
                                     error ? error.code : 0, detail);
     } @catch (NSException *exception) { (void)exception; }
 }
@@ -236,46 +248,59 @@ static void PPPFinishRequest(NSURLSessionTask *task, NSString *method, NSString 
         PPPLogRecordRequestStarted(longLived);
 
         double start = PPPMonotonicSeconds();
-        PPPWatchdogToken *token = [[PPPWatchdogToken alloc] init];
         __weak NSURLSessionTask *weakTask = self;
+        __block BOOL warned5 = NO;
+        __block BOOL warned20 = NO;
         dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
 
-        NSArray<NSNumber *> *checkpoints = @[@0.5, @1.0, @2.0, @3.0, @5.0, @8.0,
-                                             @12.0, @20.0, @30.0, @45.0, @60.0, @90.0];
-        for (NSNumber *checkpoint in checkpoints) {
-            double delay = checkpoint.doubleValue;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                           queue, ^{
-                @autoreleasepool {
-                    @try {
-                        NSURLSessionTask *task = weakTask;
-                        double elapsed = PPPMonotonicSeconds() - start;
-                        if (!task || task.state != NSURLSessionTaskStateRunning) {
-                            PPPFinishRequest(task, method, host, longLived, elapsed, token, NO);
-                            return;
-                        }
-                        if (delay == 5.0 && !longLived) {
+        // Single self-rescheduling chain: one outstanding block per request.
+        // weakTick is __block __weak so the chain never retains itself.
+        __block __weak void (^weakTick)(void);
+        void (^tick)(void) = ^{
+            @autoreleasepool {
+                @try {
+                    NSURLSessionTask *task = weakTask;
+                    double elapsed = PPPMonotonicSeconds() - start;
+                    if (!task || task.state != NSURLSessionTaskStateRunning) {
+                        PPPFinishRequest(task, method, host, longLived, elapsed, NO);
+                        return;
+                    }
+                    if (elapsed >= 5.0 && !warned5) {
+                        warned5 = YES;
+                        if (!longLived) {
                             PPPLogWrite(PPPLogLevelWarning, @"req",
-                                        @"请求 5 秒仍未完成: %@ %@ (state=Running；本层无法判断连接是否已建立，以完成/失败日志为准)",
+                                        @"请求 5 秒仍未完成: %@ %@ (state=Running；以完成/失败日志为准)",
                                         method, host);
-                        } else if (delay == 20.0) {
-                            if (longLived) {
-                                PPPLogWrite(PPPLogLevelDebug, @"req",
-                                            @"长连接保持中（正常，非卡顿）: %@ %@ · %.0fs",
-                                            method, host, elapsed);
-                            } else {
-                                PPPLogWrite(PPPLogLevelWarning, @"req",
-                                            @"请求 20 秒仍未完成: %@ %@ (state=Running；请对照代理服务器端该域名的分流日志)",
-                                            method, host);
-                            }
                         }
-                        if (delay >= 90.0) {
-                            PPPFinishRequest(task, method, host, longLived, elapsed, token, YES);
+                    }
+                    if (elapsed >= 20.0 && !warned20) {
+                        warned20 = YES;
+                        if (longLived) {
+                            PPPLogWrite(PPPLogLevelDebug, @"req",
+                                        @"长连接保持中（正常，非卡顿）: %@ %@ · %.0fs",
+                                        method, host, elapsed);
+                        } else {
+                            PPPLogWrite(PPPLogLevelWarning, @"req",
+                                        @"请求 20 秒仍未完成: %@ %@ (state=Running)",
+                                        method, host);
                         }
-                    } @catch (NSException *exception) { (void)exception; }
-                }
-            });
-        }
+                    }
+                    if (elapsed >= 90.0) {
+                        PPPFinishRequest(task, method, host, longLived, elapsed, YES);
+                        return;
+                    }
+                    void (^next)(void) = weakTick;
+                    if (next) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                     (int64_t)(0.5 * NSEC_PER_SEC)),
+                                       queue, next);
+                    }
+                } @catch (NSException *exception) { (void)exception; }
+            }
+        };
+        weakTick = tick;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       queue, tick);
     } @catch (NSException *exception) { (void)exception; }
 }
 
