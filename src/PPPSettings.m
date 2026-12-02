@@ -1,5 +1,6 @@
 #import "PPPSettings.h"
 #import "PPPLog.h"
+#import "PPPRuntimeConfig.h"
 
 NSString *PPPNameForProxyType(PPPProxyType type) {
     switch (type) {
@@ -8,6 +9,22 @@ NSString *PPPNameForProxyType(PPPProxyType type) {
         case PPPProxyTypeHTTPS:  return @"HTTPS";
     }
     return @"SOCKS5";
+}
+
+#pragma mark - Defensive decoding
+
+/** NSUserDefaults can hold stale or corrupted values from an older build.
+ *  Never let a non-string reach code that sends it Objective-C string
+ *  messages — that was a common source of an EXC_BAD_ACCESS when the panel
+ *  opened. */
+static NSString *PPPStringValue(id value) {
+    return [value isKindOfClass:[NSString class]] ? (NSString *)value : @"";
+}
+
+static NSInteger PPPIntegerValue(id value, NSInteger fallback) {
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value integerValue];
+    if ([value isKindOfClass:[NSString class]]) return [(NSString *)value integerValue];
+    return fallback;
 }
 
 #pragma mark - PPPProxyProfile
@@ -27,12 +44,19 @@ NSString *PPPNameForProxyType(PPPProxyType type) {
 
 + (instancetype)profileWithDictionary:(NSDictionary *)dict {
     PPPProxyProfile *p = [[PPPProxyProfile alloc] init];
-    p.identifier = dict[@"id"] ?: [[NSUUID UUID] UUIDString];
-    p.type = (PPPProxyType)[dict[@"type"] integerValue];
-    p.host = dict[@"host"] ?: @"";
-    p.port = dict[@"port"] ? [dict[@"port"] integerValue] : 7890;
-    p.username = dict[@"username"] ?: @"";
-    p.password = dict[@"password"] ?: @"";
+    if (![dict isKindOfClass:[NSDictionary class]]) dict = @{};
+
+    p.identifier = PPPStringValue(dict[@"id"]);
+    if (!p.identifier.length) p.identifier = [[NSUUID UUID] UUIDString];
+
+    NSInteger type = PPPIntegerValue(dict[@"type"], PPPProxyTypeSOCKS5);
+    if (type < PPPProxyTypeSOCKS5 || type > PPPProxyTypeHTTPS) type = PPPProxyTypeSOCKS5;
+    p.type = (PPPProxyType)type;
+
+    p.host     = PPPStringValue(dict[@"host"]);
+    p.port     = PPPIntegerValue(dict[@"port"], 7890);
+    p.username = PPPStringValue(dict[@"username"]);
+    p.password = PPPStringValue(dict[@"password"]);
     return p;
 }
 
@@ -69,6 +93,7 @@ static NSString * const kEnabled   = @"PPP.enabled";
 static NSString * const kSocket   = @"PPP.socketHookEnabled";
 static NSString * const kQUIC     = @"PPP.blockQUIC";
 static NSString * const kCalls    = @"PPP.proxyCalls";
+static NSString * const kVerbose  = @"PPP.verboseLogging";
 static NSString * const kProfiles = @"PPP.profiles";
 static NSString * const kActive   = @"PPP.activeIndex";
 
@@ -112,6 +137,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     _socketHookEnabled  = [_defaults objectForKey:[self keyFor:kSocket]]  ? [_defaults boolForKey:[self keyFor:kSocket]]  : NO;
     _blockQUIC          = [_defaults objectForKey:[self keyFor:kQUIC]]    ? [_defaults boolForKey:[self keyFor:kQUIC]]    : YES;
     _proxyCalls         = [_defaults objectForKey:[self keyFor:kCalls]]   ? [_defaults boolForKey:[self keyFor:kCalls]]   : NO;
+    _verboseLogging     = [_defaults objectForKey:[self keyFor:kVerbose]] ? [_defaults boolForKey:[self keyFor:kVerbose]] : NO;
     _activeIndex        = [_defaults objectForKey:[self keyFor:kActive]]  ? [_defaults integerForKey:[self keyFor:kActive]] : 0;
 
     NSArray *stored = [_defaults arrayForKey:[self keyFor:kProfiles]];
@@ -128,6 +154,11 @@ static NSString * const kActive   = @"PPP.activeIndex";
     if (_activeIndex < 0 || _activeIndex >= (NSInteger)_profiles.count) {
         _activeIndex = 0;
     }
+    [self publish];
+}
+
+- (void)publish {
+    [PPPRuntimeConfig publishFromSettings:self];
 }
 
 - (void)save {
@@ -135,6 +166,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     [_defaults setBool:_socketHookEnabled forKey:[self keyFor:kSocket]];
     [_defaults setBool:_blockQUIC         forKey:[self keyFor:kQUIC]];
     [_defaults setBool:_proxyCalls        forKey:[self keyFor:kCalls]];
+    [_defaults setBool:_verboseLogging    forKey:[self keyFor:kVerbose]];
     [_defaults setInteger:_activeIndex    forKey:[self keyFor:kActive]];
 
     NSMutableArray *raw = [NSMutableArray arrayWithCapacity:_profiles.count];
@@ -145,8 +177,10 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // NSUserDefaults writes asynchronously; synchronize makes the change visible
     // immediately to any code path that reads defaults on another thread.
     [_defaults synchronize];
-    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d active=%ld profiles=%lu",
-           _enabled, _socketHookEnabled, _blockQUIC, (long)_activeIndex, (unsigned long)_profiles.count);
+    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d active=%ld profiles=%lu",
+           _enabled, _socketHookEnabled, _blockQUIC, _verboseLogging,
+           (long)_activeIndex, (unsigned long)_profiles.count);
+    [self publish];
 }
 
 - (PPPProxyProfile *)activeProfile {
@@ -159,6 +193,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
 - (void)addProfile:(PPPProxyProfile *)profile {
     [_profiles addObject:profile];
     _activeIndex = (NSInteger)_profiles.count - 1;
+    [self publish];
 }
 
 - (void)removeProfileAtIndex:(NSInteger)index {
@@ -169,59 +204,13 @@ static NSString * const kActive   = @"PPP.activeIndex";
     } else if (_activeIndex > index) {
         _activeIndex--;
     }
+    [self publish];
 }
 
-/**
- * Keys documented by CFNetwork / configuration-profile payloads:
- *   HTTPEnable / HTTPProxy / HTTPPort
- *   HTTPSEnable / HTTPSProxy / HTTPSPort
- *   SOCKSEnable / SOCKSProxy / SOCKSPort
- *   ProxyAutoConfigEnable / ProxyAutoDiscoveryEnable
- *   HTTPProxyUsername / HTTPProxyPassword, Username / Password (kCFProxy*Key)
- *
- * HTTP and HTTPS are two independent groups: enabling only one of them leaves the
- * other scheme connecting directly. For an ordinary HTTP CONNECT proxy we fill both.
- */
+/** Delegates to the single source of truth so NSURLSession hooks and the
+ *  runtime snapshot can never disagree about the dictionary contents. */
 - (NSDictionary *)connectionProxyDictionary {
-    if (!self.enabled) return nil;
-    PPPProxyProfile *p = self.activeProfile;
-    if (![p isValid]) return nil;
-
-    NSString *host = [p.host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSNumber *port = @(p.port);
-    NSMutableDictionary *d = [NSMutableDictionary dictionary];
-
-    if (p.type == PPPProxyTypeSOCKS5) {
-        d[@"SOCKSEnable"] = @1;
-        d[@"SOCKSProxy"]  = host;
-        d[@"SOCKSPort"]   = port;
-    } else if (p.type == PPPProxyTypeHTTP) {
-        d[@"HTTPEnable"]  = @1;
-        d[@"HTTPProxy"]   = host;
-        d[@"HTTPPort"]    = port;
-    } else { // PPPProxyTypeHTTPS
-        d[@"HTTPSEnable"] = @1;
-        d[@"HTTPSProxy"]  = host;
-        d[@"HTTPSPort"]   = port;
-    }
-
-    if (p.username.length) {
-        d[@"Username"]          = p.username;
-        d[@"HTTPProxyUsername"] = p.username;
-        d[@"HTTPSProxyUsername"] = p.username;
-        d[@"SOCKSProxyUsername"] = p.username;
-    }
-    if (p.password.length) {
-        d[@"Password"]          = p.password;
-        d[@"HTTPProxyPassword"] = p.password;
-        d[@"HTTPSProxyPassword"] = p.password;
-        d[@"SOCKSProxyPassword"] = p.password;
-    }
-
-    // Prevent PAC / WPAD from overriding our explicit settings.
-    d[@"ProxyAutoConfigEnable"]    = @0;
-    d[@"ProxyAutoDiscoveryEnable"] = @0;
-    return d;
+    return PPPProxyDictionaryForProfile(self.activeProfile, self.enabled);
 }
 
 @end

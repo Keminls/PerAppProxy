@@ -39,6 +39,7 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
 @property (nonatomic, assign) BOOL socketHookEnabled;  // low-level connect() redirection (experimental, default OFF)
 @property (nonatomic, assign) BOOL blockQUIC;          // fail UDP/443 to force TCP fallback
 @property (nonatomic, assign) BOOL proxyCalls;         // reserved: proxy for call/streaming subsystems
+@property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
 @property (nonatomic, strong) NSMutableArray<PPPProxyProfile *> *profiles;
 @property (nonatomic, assign) NSInteger activeIndex;
 
@@ -52,6 +53,10 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
 - (void)removeProfileAtIndex:(NSInteger)index;
 - (void)reload;
 - (void)save;
+
+/** Republish an immutable runtime snapshot for the network hot path.
+ *  Must be called on the main thread after any in-memory change. */
+- (void)publish;
 
 @end
 

@@ -59,16 +59,20 @@ static int prepend_rebindings(struct rebindings_entry **head,
     return 0;
 }
 
-/** __DATA_CONST is read-only on modern iOS; use VM_PROT_COPY to get a writable shadow. */
-static void ppp_make_writable(section_t *section, intptr_t slide) {
+/** __DATA_CONST is read-only on modern iOS; use VM_PROT_COPY to get a writable shadow.
+ *  This is a plain C file (no ObjC BOOL): returns 1 when writable, 0 when the
+ *  caller must skip the section instead of faulting on a read-only page. */
+static int ppp_make_writable(section_t *section, intptr_t slide) {
     vm_address_t addr = (vm_address_t)((uintptr_t)slide + section->addr);
     vm_size_t size = (vm_size_t)section->size;
-    if (size == 0) return;
+    if (size == 0) return 1;
     size_t pageSize = (size_t)getpagesize();
     vm_address_t page = addr & ~(vm_address_t)(pageSize - 1);
     vm_size_t len = (vm_size_t)(((addr + size) - page + pageSize - 1) & ~(size_t)(pageSize - 1));
-    vm_protect(mach_task_self(), page, len, FALSE,
-               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    // If this fails we must NOT touch bindings[i]: writing a read-only
+    // __DATA_CONST page is a guaranteed SIGBUS on hardened apps.
+    return vm_protect(mach_task_self(), page, len, FALSE,
+                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS ? 1 : 0;
 }
 
 static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
@@ -98,11 +102,27 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
             for (size_t j = 0; j < cur->rebindings_nel; j++) {
                 if (cur->rebindings[j].name &&
                     strcmp(&symbolName[1], cur->rebindings[j].name) == 0) {
+                    /* Idempotent replay.
+                     *
+                     * ppp_rebind_symbols() is called once per module. On the
+                     * second call fishhook walks every already-patched image
+                     * again with the WHOLE rebinding chain. The original
+                     * implementation updated `replaced` whenever it differed
+                     * from the current binding, which on replay means:
+                     *   replaced = orig, bindings[i] = our_hook  -> overwrite
+                     *   replaced = our_hook
+                     * Any fallback to the "original" then recurses forever and
+                     * crashes the host app at launch. Save the real original
+                     * exactly once (when `replaced` is still NULL) and leave
+                     * already-patched bindings alone. */
+                    void *replacement = cur->rebindings[j].replacement;
                     if (cur->rebindings[j].replaced != NULL &&
-                        *(cur->rebindings[j].replaced) != bindings[i]) {
+                        *(cur->rebindings[j].replaced) == NULL) {
                         *(cur->rebindings[j].replaced) = bindings[i];
                     }
-                    bindings[i] = cur->rebindings[j].replacement;
+                    if (bindings[i] != replacement) {
+                        bindings[i] = replacement;
+                    }
                     goto symbol_loop;
                 }
             }
@@ -154,7 +174,7 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
             section_t *sect = (section_t *)(cur + sizeof(segment_command_t)) + j;
             uint32_t type = sect->flags & SECTION_TYPE;
             if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
-                ppp_make_writable(sect, slide);
+                if (!ppp_make_writable(sect, slide)) continue;
                 perform_rebinding_with_section(rebindings, sect, slide,
                                                symtab, strtab, indirectSymtab);
             }

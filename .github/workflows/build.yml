@@ -28,6 +28,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: 计算版本号
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF#refs/tags/v}"
+          else
+            V="0.2.0-dev.${{ github.run_number }}"
+          fi
+          B="$(git rev-parse --short HEAD)"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "build=$B" >> "$GITHUB_OUTPUT"
+          echo "==> PerAppProxy $V+$B"
+
       - name: 选择 Xcode / 打印 SDK
         run: |
           XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort | tail -1 || true)
@@ -41,20 +54,27 @@ jobs:
       - name: 编译 + 打包
         env:
           DEPLOYMENT_TARGET: ${{ inputs.deployment_target || '15.0' }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD_ID: ${{ steps.ver.outputs.build }}
         run: make package
 
-      - name: 校验产物
+      - name: 校验产物（含嵌入版本号）
         run: |
           make verify
+          echo "=== VERSION.txt ==="
+          cat build/VERSION.txt
           ls -lh build
 
       - name: 上传 dylib / zip
         uses: actions/upload-artifact@v4
         with:
-          name: PerAppProxy-dylib
+          name: PerAppProxy-${{ steps.ver.outputs.version }}
           path: |
             build/PerAppProxy.dylib
+            build/PerAppProxy-${{ steps.ver.outputs.version }}.dylib
             build/PerAppProxy.zip
+            build/PerAppProxy-${{ steps.ver.outputs.version }}.zip
+            build/VERSION.txt
           if-no-files-found: error
 
       - name: （可选）注入到自建 IPA
@@ -78,11 +98,16 @@ jobs:
         with:
           name: PerAppProxy ${{ github.ref_name }}
           body: |
-            产物：
-            - `PerAppProxy.dylib` — 直接导入 TrollFools / LiveContainer Tweaks
-            - `PerAppProxy.zip` — 打包好的 dylib
+            版本：`${{ steps.ver.outputs.version }}+${{ steps.ver.outputs.build }}`
 
-            双指长按呼出设置面板。详见 README。
+            产物：
+            - `PerAppProxy.dylib` — 稳定文件名，直接导入 TrollFools / LiveContainer Tweaks
+            - `PerAppProxy-<版本>.dylib` / `.zip` — 带版本号的副本
+            - `VERSION.txt` — 纯文本版本号
+            - dylib 内嵌版本字符串，可用 `strings PerAppProxy.dylib | grep PerAppProxy/` 查看
+
+            双指长按呼出设置面板；「诊断」区可查看运行日志与连接统计。详见 README。
           files: |
-            build/PerAppProxy.dylib
-            build/PerAppProxy.zip
+            build/PerAppProxy*.dylib
+            build/PerAppProxy*.zip
+            build/VERSION.txt

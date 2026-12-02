@@ -1,10 +1,12 @@
 #import "PPPProxyEngine.h"
 #import "PPPSettings.h"
+#import "PPPRuntimeConfig.h"
 #import "PPPLog.h"
 #import "fishhook.h"
 
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <dlfcn.h>
 
 #pragma mark - Swizzling helper (handles inherited implementations)
 
@@ -13,8 +15,8 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
     Method mOriginal = class_getInstanceMethod(target, original);
     Method mReplacement = class_getInstanceMethod(target, replacement);
     if (!mOriginal || !mReplacement) {
-        PPPLog(@"swizzle skipped (method missing): %@ %@",
-               NSStringFromClass(cls), NSStringFromSelector(original));
+        PPPLogWarn(@"swizzle skipped (method missing): %@ %@",
+                   NSStringFromClass(cls), NSStringFromSelector(original));
         return;
     }
     if (class_addMethod(target, original,
@@ -53,17 +55,24 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
     return config;
 }
 
-/** Getter is the last line of defence: even a configuration the app built by hand
- *  reports our dictionary whenever NSURLSession reads the property. */
+/** Getter is the last line of defence: even a configuration the app built by
+ *  hand reports our dictionary whenever NSURLSession reads the property. */
 - (NSDictionary *)ppp_connectionProxyDictionary {
-    NSDictionary *ours = [[PPPSettings shared] connectionProxyDictionary];
-    if (ours) return ours;
+    NSDictionary *ours = [PPPRuntimeConfig current].proxyDictionary;
+    if (ours) {
+        PPPLogTrace(@"connectionProxyDictionary getter -> injected %@", ours);
+        return ours;
+    }
     return [self ppp_connectionProxyDictionary]; // swizzled -> original
 }
 
 /** Some apps explicitly clear the proxy (@{}) to defeat capture tools. Keep ours. */
 - (void)ppp_setConnectionProxyDictionary:(NSDictionary *)dictionary {
-    NSDictionary *ours = [[PPPSettings shared] connectionProxyDictionary];
+    NSDictionary *ours = [PPPRuntimeConfig current].proxyDictionary;
+    if (ours && ![dictionary isEqualToDictionary:ours]) {
+        PPPLogThrottled(@"setter-override", 10.0, PPPLogLevelDebug, @"session",
+                        @"应用尝试覆盖代理字典，已保留我们的配置");
+    }
     [self ppp_setConnectionProxyDictionary:(ours ?: dictionary)]; // swizzled -> original
 }
 
@@ -95,7 +104,7 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 static CFDictionaryRef (*ppp_orig_CFNetworkCopySystemProxySettings)(void);
 
 static CFDictionaryRef ppp_CFNetworkCopySystemProxySettings(void) {
-    NSDictionary *ours = [[PPPSettings shared] connectionProxyDictionary];
+    NSDictionary *ours = [PPPRuntimeConfig current].proxyDictionary;
     if (ours) {
         // "Copy" semantics: caller owns the returned dictionary.
         return (__bridge_retained CFDictionaryRef)[ours copy];
@@ -114,9 +123,11 @@ static CFDictionaryRef ppp_CFNetworkCopySystemProxySettings(void) {
 
 + (void)applyProxyToConfiguration:(NSURLSessionConfiguration *)configuration {
     if (!configuration) return;
-    NSDictionary *dictionary = [[PPPSettings shared] connectionProxyDictionary];
+    NSDictionary *dictionary = [PPPRuntimeConfig current].proxyDictionary;
     if (dictionary) {
         [configuration setConnectionProxyDictionary:dictionary];
+        PPPLogThrottled(@"apply-config", 10.0, PPPLogLevelDebug, @"session",
+                        @"已注入 NSURLSession 代理字典: %@", dictionary);
     }
     // When disabled we deliberately leave the app's own configuration untouched.
 }
@@ -149,7 +160,14 @@ static CFDictionaryRef ppp_CFNetworkCopySystemProxySettings(void) {
         };
         ppp_rebind_symbols(rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
 
-        PPPLog(@"NSURLSession proxy engine installed");
+        if (!ppp_orig_CFNetworkCopySystemProxySettings) {
+            ppp_orig_CFNetworkCopySystemProxySettings = (CFDictionaryRef (*)(void))
+                dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+        }
+
+        PPPLogWrite(PPPLogLevelInfo, @"hook",
+                    @"NSURLSession proxy engine installed (CFNetwork orig=%@)",
+                    ppp_orig_CFNetworkCopySystemProxySettings ? @"OK" : @"MISSING");
     });
 }
 

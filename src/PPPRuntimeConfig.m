@@ -1,0 +1,153 @@
+#import "PPPRuntimeConfig.h"
+#import "PPPLog.h"
+#import "PPPSocketHook.h"
+
+#include <pthread.h>
+
+#pragma mark - Proxy dictionary
+
+NSDictionary *PPPProxyDictionaryForProfile(PPPProxyProfile *p, BOOL enabled) {
+    if (!enabled || !p || ![p isValid]) return nil;
+
+    NSString *host = [p.host stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSNumber *port = @(p.port);
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+
+    if (p.type == PPPProxyTypeSOCKS5) {
+        d[@"SOCKSEnable"] = @1;
+        d[@"SOCKSProxy"]  = host;
+        d[@"SOCKSPort"]   = port;
+    } else {
+        // HTTP CONNECT proxies serve both http:// and https://. CFNetwork
+        // reads HTTPEnable for http requests and HTTPSEnable for https ones;
+        // filling only one of them silently bypasses the proxy for the other,
+        // which is why an all-HTTPS app (YouTube) appeared to ignore HTTP
+        // proxies entirely.
+        d[@"HTTPEnable"]  = @1;
+        d[@"HTTPProxy"]   = host;
+        d[@"HTTPPort"]    = port;
+        d[@"HTTPSEnable"] = @1;
+        d[@"HTTPSProxy"]  = host;
+        d[@"HTTPSPort"]   = port;
+    }
+
+    if (p.username.length) {
+        d[@"Username"]            = p.username;
+        d[@"HTTPProxyUsername"]   = p.username;
+        d[@"HTTPSProxyUsername"]  = p.username;
+        d[@"SOCKSProxyUsername"]  = p.username;
+    }
+    if (p.password.length) {
+        d[@"Password"]            = p.password;
+        d[@"HTTPProxyPassword"]   = p.password;
+        d[@"HTTPSProxyPassword"]  = p.password;
+        d[@"SOCKSProxyPassword"]  = p.password;
+    }
+
+    // Stop PAC / WPAD from overriding our explicit settings.
+    d[@"ProxyAutoConfigEnable"]    = @0;
+    d[@"ProxyAutoDiscoveryEnable"] = @0;
+    return [d copy];
+}
+
+#pragma mark - Snapshot
+
+@interface PPPRuntimeConfig ()
+@property (nonatomic, readwrite) BOOL enabled;
+@property (nonatomic, readwrite) BOOL socketHookEnabled;
+@property (nonatomic, readwrite) BOOL blockQUIC;
+@property (nonatomic, readwrite) BOOL verboseLogging;
+@property (nonatomic, readwrite) BOOL proxyValid;
+@property (nonatomic, readwrite) PPPProxyType proxyType;
+@property (nonatomic, readwrite, copy) NSString *host;
+@property (nonatomic, readwrite) NSInteger port;
+@property (nonatomic, readwrite, copy) NSString *username;
+@property (nonatomic, readwrite, copy) NSString *password;
+@property (nonatomic, readwrite, copy, nullable) NSDictionary *proxyDictionary;
+@end
+
+@implementation PPPRuntimeConfig
+
+- (instancetype)initEmpty {
+    if ((self = [super init])) {
+        _enabled = NO;
+        _socketHookEnabled = NO;
+        _blockQUIC = YES;
+        _verboseLogging = NO;
+        _proxyValid = NO;
+        _proxyType = PPPProxyTypeSOCKS5;
+        _host = @"";
+        _port = 0;
+        _username = @"";
+        _password = @"";
+        _proxyDictionary = nil;
+    }
+    return self;
+}
+
+@end
+
+static pthread_mutex_t g_configLock = PTHREAD_MUTEX_INITIALIZER;
+static PPPRuntimeConfig *g_config = nil;
+
++ (instancetype)current {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_config = [[PPPRuntimeConfig alloc] initEmpty];
+    });
+    pthread_mutex_lock(&g_configLock);
+    PPPRuntimeConfig *snapshot = g_config;  // strong local retains under ARC
+    pthread_mutex_unlock(&g_configLock);
+    return snapshot;
+}
+
++ (instancetype)testConfigWithProfile:(PPPProxyProfile *)profile {
+    PPPRuntimeConfig *c = [[PPPRuntimeConfig alloc] initEmpty];
+    c.enabled = YES;
+    c.proxyValid = [profile isValid];
+    c.proxyType = profile.type;
+    c.host = [profile.host stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    c.port = profile.port;
+    c.username = profile.username ?: @"";
+    c.password = profile.password ?: @"";
+    return c;
+}
+
++ (void)publishFromSettings:(PPPSettings *)settings {
+    if (!settings) return;
+
+    PPPRuntimeConfig *fresh = [[PPPRuntimeConfig alloc] initEmpty];
+    PPPProxyProfile *profile = settings.activeProfile;   // main-thread callers only
+
+    fresh.enabled           = settings.enabled;
+    fresh.socketHookEnabled = settings.socketHookEnabled;
+    fresh.blockQUIC         = settings.blockQUIC;
+    fresh.verboseLogging    = settings.verboseLogging;
+    fresh.proxyType         = profile.type;
+    fresh.host              = [profile.host stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    fresh.port              = profile.port;
+    fresh.username          = profile.username ?: @"";
+    fresh.password          = profile.password ?: @"";
+    fresh.proxyValid        = [profile isValid];
+    fresh.proxyDictionary   = PPPProxyDictionaryForProfile(profile, settings.enabled);
+
+    pthread_mutex_lock(&g_configLock);
+    g_config = fresh;
+    pthread_mutex_unlock(&g_configLock);
+
+    if (PPPLogIsVerbose() != settings.verboseLogging) {
+        PPPLogSetVerbose(settings.verboseLogging);
+    }
+    PPPSocketHookInvalidateCache();
+
+    PPPLogWrite(PPPLogLevelInfo, @"cfg",
+                @"published: enabled=%d socket=%d quic=%d type=%@ host=%@ port=%ld valid=%d",
+                fresh.enabled, fresh.socketHookEnabled, fresh.blockQUIC,
+                PPPNameForProxyType(fresh.proxyType), fresh.host,
+                (long)fresh.port, fresh.proxyValid);
+}
+
+@end

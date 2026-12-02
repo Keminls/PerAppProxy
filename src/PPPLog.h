@@ -1,10 +1,65 @@
 #import <Foundation/Foundation.h>
+#include <stdarg.h>
 
 #ifndef PPPLog_h
 #define PPPLog_h
 
-// Unified log prefix so you can filter the device console:
-//   log stream --predicate 'eventMessage CONTAINS "[PerAppProxy]"'
-#define PPPLog(fmt, ...) NSLog((@"[PerAppProxy] " fmt), ##__VA_ARGS__)
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSUInteger, PPPLogLevel) {
+    PPPLogLevelError   = 0,
+    PPPLogLevelWarning = 1,
+    PPPLogLevelInfo    = 2,
+    PPPLogLevelDebug   = 3,
+    PPPLogLevelTrace   = 4,
+};
+
+/** Monotonic seconds for timing. Never affected by wall-clock adjustments. */
+FOUNDATION_EXPORT double PPPMonotonicSeconds(void);
+
+/** Verbose (Debug/Trace) logging is off by default to keep the hot path cheap. */
+FOUNDATION_EXPORT void PPPLogSetVerbose(BOOL verbose);
+FOUNDATION_EXPORT BOOL PPPLogIsVerbose(void);
+FOUNDATION_EXPORT void PPPLogSetConsoleEnabled(BOOL enabled);
+
+FOUNDATION_EXPORT void PPPLogWriteV(PPPLogLevel level, NSString *tag,
+                                    NSString *format, va_list args) NS_FORMAT_FUNCTION(3, 0);
+FOUNDATION_EXPORT void PPPLogWrite(PPPLogLevel level, NSString *tag,
+                                   NSString *format, ...) NS_FORMAT_FUNCTION(3, 4);
+
+/** Drops repeats of the same key within minInterval; counts them as suppressed. */
+FOUNDATION_EXPORT void PPPLogThrottled(NSString *key, NSTimeInterval minInterval,
+                                       PPPLogLevel level, NSString *tag,
+                                       NSString *format, ...) NS_FORMAT_FUNCTION(5, 6);
+
+#pragma mark - Connection accounting
+
+FOUNDATION_EXPORT void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,
+                                              double milliseconds, NSString * _Nullable reason);
+FOUNDATION_EXPORT void PPPLogRecordBlockedQUIC(NSString *endpoint);
+FOUNDATION_EXPORT void PPPLogResetStats(void);
+
+/** Single-line summary for the settings cell. */
+FOUNDATION_EXPORT NSString *PPPLogDiagnosticsSummary(void);
+/** Full multi-line report for copy / share. */
+FOUNDATION_EXPORT NSString *PPPLogDiagnosticsReport(void);
+
+#pragma mark - Ring buffer
+
+FOUNDATION_EXPORT NSArray<NSString *> *PPPLogRecentLines(NSUInteger limit);
+FOUNDATION_EXPORT NSString *PPPLogAllLines(void);
+FOUNDATION_EXPORT void PPPLogClear(void);
+FOUNDATION_EXPORT NSUInteger PPPLogSuppressedCount(void);
+
+NS_ASSUME_NONNULL_END
+
+/* Convenience macros. PPPLog keeps the original call sites working. */
+#define PPPLog(fmt, ...)          PPPLogWrite(PPPLogLevelInfo,    @"", fmt, ##__VA_ARGS__)
+#define PPPLogError(fmt, ...)     PPPLogWrite(PPPLogLevelError,   @"", fmt, ##__VA_ARGS__)
+#define PPPLogWarn(fmt, ...)      PPPLogWrite(PPPLogLevelWarning, @"", fmt, ##__VA_ARGS__)
+#define PPPLogDebug(fmt, ...)     PPPLogWrite(PPPLogLevelDebug,   @"", fmt, ##__VA_ARGS__)
+#define PPPLogTrace(fmt, ...)     PPPLogWrite(PPPLogLevelTrace,   @"", fmt, ##__VA_ARGS__)
+/* Network hot path: at most one line per key every 3 seconds. */
+#define PPPLogNet(key, fmt, ...)  PPPLogThrottled(key, 3.0, PPPLogLevelInfo, @"net", fmt, ##__VA_ARGS__)
 
 #endif /* PPPLog_h */

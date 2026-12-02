@@ -44,17 +44,30 @@
 │    → NSUserDefaults (按 bundle id 加前缀)                      │
 └──────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────┐
+│  配置层  (PPPRuntimeConfig)                                   │
+│  不可变快照 + pthread mutex，网络热路径只读快照                 │
+│  消除「UI 改 profiles / 网络线程读 profiles」的并发崩溃         │
+│  预生成 connectionProxyDictionary 与代理地址缓存               │
+└──────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
 │  ObjC 层  (PPPProxyEngine)                                    │
 │  swizzle NSURLSessionConfiguration:                           │
 │    +default / +ephemeral / +background... / getter / setter    │
 │  swizzle NSURLSession: +sessionWithConfiguration: (两个重载)   │
 │  fishhook CFNetworkCopySystemProxySettings                    │
-│    → connectionProxyDictionary (HTTP / HTTPS / SOCKS 三组键)  │
+│    → connectionProxyDictionary (HTTP+HTTPS / SOCKS 键)        │
 └──────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────┐
 │  C 层  (PPPSocketHook, 实验性, 默认关)                        │
-│  fishhook connect() → 连代理 → SOCKS5 / HTTP CONNECT 握手      │
+│  fishhook connect() + 观察 getaddrinfo 建立 IP→域名反查表      │
+│  → SOCKS5 ATYP=DOMAIN / HTTP CONNECT 用域名（代理远程解析）    │
+│  → poll 驱动的非阻塞握手，4 秒硬超时 + 失败熔断                 │
 │  UDP :443 直接返回 ECONNREFUSED → 促使 QUIC 回退到 TCP         │
+└──────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  诊断层  (PPPLog / PPPVersion)                                │
+│  分级日志 + 600 行环形缓冲 + 限流 + 连接统计                   │
+│  面板「诊断」区可查看/复制日志，dylib 内嵌版本字符串            │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -68,7 +81,7 @@
 | 认证 | `Username` / `Password`、`HTTPProxyUsername` / `...Password` 等 |
 | 防绕过 | `ProxyAutoConfigEnable=0` `ProxyAutoDiscoveryEnable=0` |
 
-> 注意 HTTP 与 HTTPS 是**两组独立键**，只开一组，另一类请求仍直连。UI 里的 `HTTP` / `HTTPS` 类型对应单组；想覆盖普通 HTTP CONNECT 代理的全部明文+加密流量，选 **SOCKS5** 最省事。
+> HTTP 与 HTTPS 是**两组独立键**：早期版本只填一组，导致全 HTTPS 的 App（YouTube）完全绕开 HTTP 代理，而 SOCKS5 一组覆盖所有协议所以正常。现在 `HTTP` / `HTTPS` 类型都会**同时填两组**，两类请求都走代理。
 
 ---
 
@@ -81,12 +94,15 @@
 | 「连接信息」服务器 / 端口 | 分组 2，两行无边框输入框（URL / 数字键盘） |
 | 「认证信息（可选）」用户名 / 密码 | 分组 3，密码行 `secureTextEntry` |
 | 「使用代理」绿色开关 | 分组 0 总开关，改动即时生效 |
-| 已存代理列表 + ✓ + (i) + 「已连接, Ping: 249 毫秒」 | 分组 4，`PPPMeasureProxyLatency` 真实 TCP 测速；左蓝勾、右 (i) |
+| 已存代理列表 + ✓ + (i) + 「已连接, Ping: 249 毫秒」 | 分组 4，`PPPMeasureProxyLatency` 测**完整代理握手**（DNS+TCP+SOCKS5/HTTP CONNECT 到测试域名）；左蓝勾、右 (i) |
 | 「＋ 添加代理」「分享代理列表」 | 新建 profile / `UIActivityViewController` 导出 |
 | 「对通话启用代理」+ 底部灰字说明 | 分组 5 高级开关 + footer 详细技术说明 |
 | 浅灰分组背景 / 白色圆角卡片 | `UITableViewStyleInsetGrouped` + 系统动态色（自动适配深色模式） |
+| —（新增） | 分组 6「诊断」：详细日志开关、连接统计、运行日志页、版本号 |
 
 (i) 按钮提供「复制代理地址 / 删除此代理」。
+
+> Ping 不再是「到代理的 TCP connect」——本地代理常常 <1ms 显示 0，而 Telegram 测的是完整握手 + 到目标的 RTT。现在测的是完整往返，失败时直接显示具体原因（认证失败 / SOCKS5 错误码 / HTTP 状态码 / 超时）。
 
 ---
 
@@ -97,14 +113,16 @@ PerAppProxy/
 ├── .github/workflows/build.yml   # macOS runner 交叉编译 + 打包 + Release
 ├── scripts/patch_ipa.sh          # 可选：把 dylib 注入自建 IPA
 ├── src/
-│   ├── PPPLog.h                  # 统一日志前缀 [PerAppProxy]
+│   ├── PPPLog.h/.m              # 分级日志、环形缓冲、限流、连接统计
+│   ├── PPPVersion.h/.m          # 版本字符串（编译期注入）
 │   ├── PPPSettings.h/.m         # 多配置模型 + NSUserDefaults 持久化
+│   ├── PPPRuntimeConfig.h/.m    # 不可变运行时快照 + 代理字典生成
 │   ├── PPPProxyEngine.h/.m      # NSURLSession / CFNetwork 层代理注入
-│   ├── PPPSocketHook.h/.m       # connect() 重定向 + QUIC 阻断 + Ping 测速
+│   ├── PPPSocketHook.h/.m       # connect()/getaddrinfo hook + 握手 + Ping
 │   ├── PPPGestureTrigger.h/.m   # 双指长按 + UIWindow hook
-│   ├── PPPProxyPanel.h/.m       # Telegram 风格设置面板
+│   ├── PPPProxyPanel.h/.m       # Telegram 风格设置面板 + 日志查看页
 │   ├── PPPEntry.m               # __attribute__((constructor)) 入口
-│   └── fishhook.h/.c            # 自包含符号重绑定 (BSD, 已改前缀)
+│   └── fishhook.h/.c            # 自包含符号重绑定 (BSD, 已改前缀 + 幂等重放修复)
 ├── Makefile                     # xcrun clang 直接编译，不用 Theos
 ├── build.sh                     # 本地包装脚本
 ├── .gitignore
@@ -128,7 +146,7 @@ git remote add origin https://github.com/<你的用户名>/PerAppProxy.git
 git push -u origin main
 ```
 
-推上去后 Actions 会自动跑；在 **Actions → Build PerAppProxy** 里下载 `PerAppProxy-dylib` artifact。打 tag 会自动发 Release：
+推上去后 Actions 会自动跑；在 **Actions → Build PerAppProxy** 里下载 `PerAppProxy-<版本>` artifact。打 tag 会自动发 Release：
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
@@ -142,9 +160,18 @@ git tag v0.1.0 && git push origin v0.1.0
 
 | 文件 | 用途 |
 | --- | --- |
-| `build/PerAppProxy.dylib` | 直接导入 TrollFools / LiveContainer Tweaks |
-| `build/PerAppProxy.zip` | 打包好的 dylib（TrollFools 支持 zip / deb） |
+| `build/PerAppProxy.dylib` | 稳定文件名，直接导入 TrollFools / LiveContainer Tweaks |
+| `build/PerAppProxy-<版本>.dylib` | 带版本号的副本，便于归档对比 |
+| `build/PerAppProxy.zip` / `build/PerAppProxy-<版本>.zip` | 打包好的 dylib（含 `VERSION.txt`） |
+| `build/VERSION.txt` | 纯文本 `版本+提交号` |
 | `build/Proxied.ipa` | 仅当手动填了 `ipa_url` 时生成的注入成品 |
+
+**版本号规则**：tag 构建用 tag 名去掉 `v`（如 `v0.2.0` → `0.2.0`），普通 push 用 `0.2.0-dev.<run_number>`；`BUILD_ID` 为短 commit sha。版本通过 `build/PPPBuildInfo.h` 编译进 dylib，可用以下命令核对，面板底部也会显示：
+
+```bash
+strings PerAppProxy.dylib | grep 'PerAppProxy/'
+# PerAppProxy/0.2.0+a1b2c3d
+```
 
 workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldid` 做 ad-hoc 签名，然后 `make package`。签名不是必需 —— TrollFools 的 `ct_bypass` 和 LiveContainer 的自动重签都会在导入时再签一次。
 
@@ -183,13 +210,18 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 - **代理类型**：`SOCKS5` / `HTTP` / `HTTPS`。
 - **连接信息**：服务器（域名或 IP）、端口（1–65535）。
 - **认证信息（可选）**：用户名 / 密码，用于 SOCKS5 user/pass 或 HTTP `Proxy-Authorization: Basic`。
-- **已存代理**：`＋ 添加代理` 新建、点条目切换（蓝色 ✓ 表示当前）、右侧 (i) 复制 / 删除、`分享代理列表` 导出。状态行显示真实 TCP Ping。
+- **已存代理**：`＋ 添加代理` 新建、点条目切换（蓝色 ✓ 表示当前）、右侧 (i) 复制 / 删除、`分享代理列表` 导出。状态行显示完整代理握手 Ping，失败时显示具体原因。
 - **高级**：
-  - `低级 Socket 重定向` —— 实验性，**默认关**。接管 TCP 连接走 SOCKS5 / HTTP CONNECT。
+  - `低级 Socket 重定向` —— 实验性，**默认关**。接管 TCP 连接走 SOCKS5 / HTTP CONNECT，并把系统 DNS 结果反查为域名交给代理远程解析。
   - `阻断 QUIC (UDP/443)` —— **默认开**，配合上一项使用。
-- 点右上 **✓** 保存后即时生效（所有 hook 每次都读 `PPPSettings.shared`，无需重启）；点 **X** 丢弃未保存改动。
+- **诊断**：
+  - `详细日志` —— 打开后记录每条 `connect` 的 Debug/Trace 细节（默认关，避免高频日志拖慢热路径）。
+  - `连接统计` —— 点一下复制完整诊断报告（拦截数 / 成功失败 / 握手耗时 / 最近失败原因）。
+  - `查看运行日志` —— 页内显示最近 600 行日志，可复制全部、清空、重置统计。
+  - footer 显示 `PerAppProxy v<版本>+<提交号>`。
+- 点右上 **✓** 保存后立即生效（发布一份不可变的运行时快照，无需重启）；点 **X** 丢弃未保存改动。
 
-设备日志过滤：`[PerAppProxy]`。
+设备日志过滤：`[PerAppProxy]`。面板内也能直接看日志，不用连电脑。
 
 ---
 
@@ -201,9 +233,9 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 2. **YouTube 主要用 Google Cronet（QUIC / HTTP3 + gRPC）**，不经过 `NSURLSession`。要覆盖它必须打开「低级 Socket 重定向」并阻断 QUIC，让流量回退到 TCP —— 即便如此也不保证 100%。
 3. **QUIC 是 UDP**，HTTP / SOCKS TCP 代理无法承载，只能阻断 UDP/443 促其回退。仅拦截 `connect()` 过的 socket；使用 `sendto` 的 UDP 路径可能漏掉。
 4. **证书绑定**：YouTube / Google 部分接口做 pinning，经代理后可能校验失败。
-5. **DNS 在本地解析**：`connect()` 拿到的是已解析的 `sockaddr`，我们向 SOCKS5 代理发送的是 IP 而非域名（非 remote DNS），存在 DNS 泄漏 / 污染风险。
-6. **非阻塞 socket**：握手期间临时清掉 `O_NONBLOCK`、设 5 秒收发超时，完成后恢复。个别应用的状态机可能因此异常 —— 崩溃时先关掉高级开关。
-7. **fishhook 与宿主冲突**：LiveContainer 自己也链接 fishhook，因此本项目的入口函数改名为 `ppp_rebind_symbols`，并配合 `-fvisibility=hidden` 把内部符号全部隐藏。
+5. **DNS 反查是尽力而为**：`connect()` 只拿到 IP。现在额外观察 `getaddrinfo` 建立 `IP → 域名` 映射，SOCKS5 用 `ATYP=DOMAIN`、HTTP CONNECT 用域名，让代理远程解析（这是首页能开而视频转圈的关键修复）。但 Cronet 若使用 `CFHost` / `DNSService` / 自己缓存的硬编码 IP，映射会缺失，此时仍退回 IP 形式。
+6. **非阻塞 socket**：握手期间临时置 `O_NONBLOCK`，用 `poll()` 驱动 I/O、4 秒硬超时，结束后恢复原 flags；不再同步阻塞网络线程。仍有个别应用状态机可能异常 —— 异常时先关掉高级开关。连续失败 3 次会熔断 8 秒直连放行，避免每个新连接都等超时。
+7. **fishhook 与宿主冲突**：LiveContainer 自己也链接 fishhook，因此本项目的入口函数改名为 `ppp_rebind_symbols`，并配合 `-fvisibility=hidden` 把内部符号全部隐藏。同时修复了多次 `rebind_symbols` 重放时把「原实现」覆盖成自身 hook 的问题（会导致启动即递归崩溃），并对不可写页做了跳过保护。
 8. **LiveContainer 多 guest 共享进程**：`NSUserDefaults` 的 key 已按 `mainBundle` bundle id 加前缀，但仍建议用 App 专属 Tweak Folder。
 
 > 想要生产级的「按 App 代理」，Apple 官方路径是 **NetworkExtension**：`NEPacketTunnelProvider` + `NEProxySettings`，或 `NEAppProxyProvider` 配合 MDM / 配置描述文件的 per-app VPN。那需要开发者账号、NetworkExtension entitlement 和独立 App（不是 dylib），但能覆盖包括 UDP 在内的全部流量，且在 iOS 27 上完全合规可用。退而求其次，系统 **设置 → 无线局域网 → 配置代理** 是全局 HTTP 代理，iOS 27 一定可用，只是不分 App。
@@ -214,14 +246,34 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 
 | 现象 | 排查 |
 | --- | --- |
-| 双指长按没反应 | 看日志是否有 `[PerAppProxy] loaded into ...`；确认 dylib 真的被加载；检查是否被 `不加载 TweakLoader` 关掉 |
-| 代理不生效 | 先用普通 NSURLSession 请求验证；确认总开关开、profile 有效；打开「低级 Socket 重定向」+「阻断 QUIC」 |
-| App 崩溃 / 网络卡死 | 关掉「低级 Socket 重定向」；该模式对非阻塞 socket 是实验性的 |
-| Ping 一直「无法连接」 | 代理主机/端口不通，或代理在蜂窝网络下不可达；Ping 走真实 TCP connect，2 秒超时 |
+| 双指长按没反应 | 看日志是否有 `[PerAppProxy]` 启动行；确认 dylib 真的被加载；检查是否被 `不加载 TweakLoader` 关掉 |
+| 注入某 App 一打开就闪退 | 看设备控制台**有没有第一条 `[PerAppProxy] PerAppProxy/... starting in ...`**。完全没有 → dylib 未被加载或加载前就被系统拒绝（签名 / 反注入检测）；有启动行后崩 → 复制「诊断报告」并关掉「低级 Socket 重定向」。已修复 fishhook 重放覆盖原实现导致的递归崩溃，若仍复现请提供日志首 20 行 |
+| 打开设置面板偶发闪退 | 已修复：`connect()` 热路径曾与 UI 线程并发读写 `PPPSettings.profiles` 可变数组，现改为不可变运行时快照；同时加固了损坏的 NSUserDefaults 数据与 iPad popover anchor |
+| HTTP 代理不生效、SOCKS5 正常 | 早期版本只填了 `HTTPEnable`，漏了 `HTTPSEnable`，全 HTTPS 的 App 会绕开代理。现已同时填 HTTP + HTTPS 两组键，升级到带版本号的新 dylib |
+| 首页列表能开、视频一直转圈 | 视频走 Cronet，socket 层原先只把（可能被污染的）本地 IP 发给代理。现已做 `IP → 域名` 反查，用域名交给代理远程解析。打开「详细日志」，在日志页看 `已代理 xxx 经 ... (域名/IP, Nms)` 和 `SOCKS5 错误码 / HTTP 状态码` |
+| 感觉卡、要等几秒才有结果 | 原先每次 `connect()` 都同步 `getaddrinfo` 解析代理地址 + 阻塞握手。现改为代理地址缓存 + `poll` 非阻塞握手 + 4 秒硬超时 + 连续失败熔断。日志页「连接统计」可看握手平均/最慢耗时 |
+| Ping 一直 0ms | 旧实现只测到代理的 TCP connect（本地代理 <1ms）。现测 DNS + TCP + 完整 SOCKS5/HTTP CONNECT 握手，最小显示 1ms；失败显示具体原因 |
+| 代理不生效 | 先用普通 NSURLSession 请求验证；确认总开关开、profile 有效；打开「低级 Socket 重定向」+「阻断 QUIC」；看日志页诊断报告里的「拦截连接 / 经代理」计数 |
+| Ping「无法连接」 | 状态行会带原因：无法解析代理地址 / 连接代理超时 / 代理认证失败 / SOCKS5 目标拒绝连接 / 代理返回 HTTP 407 等 |
+| QUIC 没拦住 | 诊断报告看 `UDP/443阻断` 计数；为 0 说明 Cronet 用的是 `sendto` 而非 `connect()`，当前只能拦 `connect` 过的 UDP socket |
 | LiveContainer 报签名错误 | Tweaks 页点 **Sign**；或确认已正确配置 JIT-less 证书 |
 | TrollFools 注入失败 | 目标必须是已解密 IPA / TrollStore 安装的 App；App Store 加密二进制不可注入 |
 | YouTube 更新后失效 | 重新注入（TrollFools 会在 App 更新时自动禁用插件） |
 | 保存按钮灰色 | 服务器为空或端口不在 1–65535 |
+
+### 日志怎么看
+
+1. 面板 → **诊断** → 打开「详细日志」，复现问题。
+2. 回到面板 → **查看运行日志**，顶部是诊断摘要（拦截数、成功/失败、握手耗时、最近失败），下面是最近 600 行日志。
+3. 「操作」里可复制全部日志 / 诊断摘要，或清空日志、重置统计。
+4. 设备控制台同步输出，过滤 `[PerAppProxy]`；日志级别 `E/W/I/D/T`，`D/T` 只在「详细日志」开启时记录。
+5. 高频网络日志按目标做 3 秒限流，被抑制的条数在诊断摘要里统计，不会刷爆缓冲。
+
+启动第一行会打印精确版本，例如：
+
+```
+[PerAppProxy][I] PerAppProxy/0.2.0-dev.42+a1b2c3d starting in com.google.ios.youtube
+```
 
 ---
 
