@@ -67,6 +67,9 @@ NSDictionary *PPPProxyDictionaryForProfile(PPPProxyProfile *p, BOOL enabled) {
 @property (nonatomic, readwrite, copy, nullable) NSDictionary *proxyDictionary;
 @end
 
+static pthread_mutex_t g_configLock = PTHREAD_MUTEX_INITIALIZER;
+static PPPRuntimeConfig *g_config = nil;
+
 @implementation PPPRuntimeConfig
 
 - (instancetype)initEmpty {
@@ -86,17 +89,13 @@ NSDictionary *PPPProxyDictionaryForProfile(PPPProxyProfile *p, BOOL enabled) {
     return self;
 }
 
-@end
-
-static pthread_mutex_t g_configLock = PTHREAD_MUTEX_INITIALIZER;
-static PPPRuntimeConfig *g_config = nil;
-
 + (instancetype)current {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        g_config = [[PPPRuntimeConfig alloc] initEmpty];
-    });
+    // NOTE: no dispatch_once here. -[PPPSettings reload] publishes a snapshot
+    // during dyld initialisation, BEFORE the first +current call. A one-time
+    // initialiser would overwrite that published config with an empty one and
+    // silently disable the proxy until the user saved again.
     pthread_mutex_lock(&g_configLock);
+    if (!g_config) g_config = [[PPPRuntimeConfig alloc] initEmpty];
     PPPRuntimeConfig *snapshot = g_config;  // strong local retains under ARC
     pthread_mutex_unlock(&g_configLock);
     return snapshot;

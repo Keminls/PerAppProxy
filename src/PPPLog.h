@@ -59,7 +59,8 @@ NS_ASSUME_NONNULL_END
 #define PPPLogWarn(fmt, ...)      PPPLogWrite(PPPLogLevelWarning, @"", fmt, ##__VA_ARGS__)
 #define PPPLogDebug(fmt, ...)     PPPLogWrite(PPPLogLevelDebug,   @"", fmt, ##__VA_ARGS__)
 #define PPPLogTrace(fmt, ...)     PPPLogWrite(PPPLogLevelTrace,   @"", fmt, ##__VA_ARGS__)
-/* Network hot path: at most one line per key every 3 seconds. */
-#define PPPLogNet(key, fmt, ...)  PPPLogThrottled(key, 3.0, PPPLogLevelInfo, @"net", fmt, ##__VA_ARGS__)
+/* Hot-path logging uses PPPLogThrottled directly: a macro wrapper cannot
+ * safely accept keys built with [NSString stringWithFormat:...] because the
+ * preprocessor splits on commas inside square brackets. */
 
 #endif /* PPPLog_h */

@@ -523,8 +523,9 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
             NSString *endpoint = [NSString stringWithFormat:@"%@:%d",
                                   ppp_ip_string(addr) ?: @"?", destinationPort];
             PPPLogRecordBlockedQUIC(endpoint);
-            PPPLogNet([NSString stringWithFormat:@"quic-%@", endpoint],
-                      @"阻断 QUIC UDP/443 → %@", endpoint);
+            PPPLogThrottled([NSString stringWithFormat:@"quic-%@", endpoint], 3.0,
+                            PPPLogLevelInfo, @"net",
+                            @"阻断 QUIC UDP/443 → %@", endpoint);
             errno = ECONNREFUSED;
             return -1;
         }
@@ -539,7 +540,8 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
 
     double now = PPPMonotonicSeconds();
     if (now < g_breakUntil) {
-        PPPLogNet(@"breaker-open", @"熔断中，直连放行（代理连续失败）");
+        PPPLogThrottled(@"breaker-open", 3.0, PPPLogLevelInfo, @"net",
+                        @"熔断中，直连放行（代理连续失败）");
         return ppp_orig_connect(fd, addr, length);
     }
 

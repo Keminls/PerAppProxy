@@ -347,6 +347,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 - (void)configureCell:(UITableViewCell *)cell atIndexPath:(NSIndexPath *)indexPath {
     PPPSettings *settings = [PPPSettings shared];
     PPPProxyProfile *active = settings.activeProfile;
+    __weak typeof(self) weakSelf = self;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.tintColor = [UIColor systemBlueColor];
 
@@ -369,13 +370,13 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
             if (indexPath.row == 0) {
                 [self addTextFieldToCell:cell placeholder:@"服务器" text:active.host
                             keyboardType:UIKeyboardTypeURL secure:NO
-                                  assign:^(UITextField *f) { self.serverField = f; }];
+                                  assign:^(UITextField *f) { weakSelf.serverField = f; }];
             } else {
                 NSString *portText = active.port > 0
                     ? [NSString stringWithFormat:@"%ld", (long)active.port] : @"";
                 [self addTextFieldToCell:cell placeholder:@"端口" text:portText
                             keyboardType:UIKeyboardTypeNumberPad secure:NO
-                                  assign:^(UITextField *f) { self.portField = f; }];
+                                  assign:^(UITextField *f) { weakSelf.portField = f; }];
             }
             break;
         }
@@ -383,11 +384,11 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
             if (indexPath.row == 0) {
                 [self addTextFieldToCell:cell placeholder:@"用户名" text:active.username
                             keyboardType:UIKeyboardTypeDefault secure:NO
-                                  assign:^(UITextField *f) { self.userField = f; }];
+                                  assign:^(UITextField *f) { weakSelf.userField = f; }];
             } else {
                 [self addTextFieldToCell:cell placeholder:@"密码" text:active.password
                             keyboardType:UIKeyboardTypeDefault secure:YES
-                                  assign:^(UITextField *f) { self.passField = f; }];
+                                  assign:^(UITextField *f) { weakSelf.passField = f; }];
             }
             break;
         }
@@ -710,7 +711,10 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         [[UINavigationController alloc] initWithRootViewController:controller];
     window.rootViewController = navigation;
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     g_previousKeyWindow = [UIApplication sharedApplication].keyWindow;
+#pragma clang diagnostic pop
     [window makeKeyAndVisible];
     g_panelWindow = window;
     PPPLogWrite(PPPLogLevelInfo, @"panel", @"设置面板已打开 (v%@)", PPPFullVersionString());

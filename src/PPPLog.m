@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <string.h>
+#include <sys/time.h>
 #include <mach/mach_time.h>
 
 #pragma mark - Monotonic clock
@@ -20,12 +21,22 @@ double PPPMonotonicSeconds(void) {
     return (double)t * (double)info.numer / (double)info.denom / 1e9;
 }
 
+/** Cheap wall-clock timestamp. Pure C so it is safe during dyld init and on
+ *  the connect() hot path (no NSDateFormatter / NSLocale allocation). */
+static NSString *PPPTimestamp(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tm;
+    localtime_r(&tv.tv_sec, &tm);
+    return [NSString stringWithFormat:@"%02d:%02d:%02d.%03d",
+            tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000)];
+}
+
 #pragma mark - State
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSString *> *g_lines = nil;
-static NSMutableDictionary<NSString *, NSDate *> *g_throttle = nil;
-static NSDateFormatter *g_formatter = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *g_throttle = nil;
 
 static const NSUInteger kMaxLines = 600;
 static BOOL g_verbose = NO;
@@ -63,9 +74,6 @@ static void PPPEnsureStateLocked(void) {
         g_lines = [[NSMutableArray alloc] initWithCapacity:kMaxLines];
         g_throttle = [[NSMutableDictionary alloc] init];
         g_recentFailures = [[NSMutableArray alloc] init];
-        g_formatter = [[NSDateFormatter alloc] init];
-        g_formatter.dateFormat = @"HH:mm:ss.SSS";
-        g_formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     }
 }
 
@@ -103,9 +111,8 @@ static void PPPLogCommit(PPPLogLevel level, NSString *tag, NSString *message) {
         pthread_mutex_unlock(&g_lock);
         return;
     }
-    NSString *stamp = [g_formatter stringFromDate:[NSDate date]];
     NSString *tagPart = tag.length ? [NSString stringWithFormat:@"[%@] ", tag] : @"";
-    NSString *line = [NSString stringWithFormat:@"%@ [%@] %@%@", stamp,
+    NSString *line = [NSString stringWithFormat:@"%@ [%@] %@%@", PPPTimestamp(),
                       PPPLevelName(level), tagPart, message];
     [g_lines addObject:line];
     if (g_lines.count > kMaxLines) {
@@ -134,16 +141,16 @@ void PPPLogWrite(PPPLogLevel level, NSString *tag, NSString *format, ...) {
 
 void PPPLogThrottled(NSString *key, NSTimeInterval minInterval, PPPLogLevel level,
                      NSString *tag, NSString *format, ...) {
-    NSDate *now = [NSDate date];
+    double now = PPPMonotonicSeconds();
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
-    NSDate *last = g_throttle[key];
-    if (last && [now timeIntervalSinceDate:last] < minInterval) {
+    NSNumber *last = g_throttle[key];
+    if (last && (now - last.doubleValue) < minInterval) {
         g_suppressed++;
         pthread_mutex_unlock(&g_lock);
         return;
     }
-    g_throttle[key] = now;
+    g_throttle[key] = @(now);
     if (g_throttle.count > 256) [g_throttle removeAllObjects];
     pthread_mutex_unlock(&g_lock);
 
@@ -168,9 +175,8 @@ void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,
         if (milliseconds > g_stats.maxMs) g_stats.maxMs = milliseconds;
     }
     if (!success) {
-        NSString *stamp = [g_formatter stringFromDate:[NSDate date]];
         NSString *entry = [NSString stringWithFormat:@"%@ %@ → 失败%@",
-                           stamp, endpoint ?: @"?",
+                           PPPTimestamp(), endpoint ?: @"?",
                            reason.length ? [NSString stringWithFormat:@" (%@)", reason] : @""];
         [g_recentFailures insertObject:entry atIndex:0];
         if (g_recentFailures.count > 8) [g_recentFailures removeLastObject];
