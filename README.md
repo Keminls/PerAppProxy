@@ -265,6 +265,7 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 | SOCKS5 不行、HTTP 可以 | 看 `socket=` 是否为 0。SOCKS5 在 NSURLSession 层由 CFNetwork 本地解析 DNS；开启「低级 Socket 重定向」（会以 `ATYP=DOMAIN` 把域名交给代理远端解析），或改用 HTTP 类型 |
 | 日志里只有 `connectionProxyDictionary getter`、没有任何连接记录 | `socket=0`：TCP 没被接管，只能证明字典注入成功，不能证明请求走了代理。见下方「实战」 |
 | 启动行版本是 `0.2.0-dev+local` | 导入的是早期被 `make verify` 覆盖过版本字符串的 `PerAppProxy.dylib`；请改用最终 artifact 里带版本号的 `PerAppProxy-<版本>.dylib` |
+| 切换代理类型后不生效，停用/启用插件（重启）才恢复 | `NSURLSession` 在创建时把代理字典拷贝固化，运行期改配置影响不了已建立的会话。重启应用让会话重建；或开启「低级 Socket 重定向」（connect 层每次读最新配置，即时生效）。见下方说明 |
 
 ### 日志怎么看
 
@@ -314,6 +315,25 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 | 不折腾、已验证视频可播 | HTTP | 关 | 开 |
 
 > 详细日志开启时，`connectionProxyDictionary getter` 的字典打印已改为 10 秒限流一行，避免刷屏拖慢应用。
+
+### 为什么「切换代理类型后要重启」
+
+`NSURLSession` 在 `+sessionWithConfiguration:` 时会把 `connectionProxyDictionary` **拷贝进会话内部**。之后即使我们发布了新的运行时快照、getter 也返回新字典，**已经存在的会话仍按创建时的代理走**；CFNetwork 的连接池同样复用旧连接。
+
+典型症状（与设备日志完全一致）：
+
+- 切到 SOCKS5 → 切回 HTTP → 视频 / 页面仍然不行；
+- **停用再启用注入的插件（＝进程重启）后立即正常**；
+- 日志里 `settings saved` / `published` 都是新配置，Ping 也成功，但请求依旧失败；
+- `已注入 NSURLSession 代理字典` 只在启动和极少数时刻出现（YouTube 创建少量长生命周期会话后一直复用），而 `connectionProxyDictionary getter` 被调用几百次 —— getter 返回的是新字典，但会话没重建。
+
+这**不是配置错误，也不是 hook 失效**，是 NSURLSession 的固有行为，进程内 hook 无法让已建立的会话换代理。三条出路：
+
+1. **重启应用**（停用/启用插件，或从后台彻底杀掉重开）—— 会话重建，读到新配置。
+2. **开启「低级 Socket 重定向」** —— `connect()` hook 每次连接都读 `PPPRuntimeConfig current`，切换**即时生效**，且 SOCKS5 会用 `ATYP=DOMAIN` 走远端 DNS。代价是该层仍是实验性的。
+3. 只在需要切换时重启；日常保持一套配置不动。
+
+保存配置时若检测到代理参数变化，面板会直接弹出这条提示，日志里也会有一行 `[W] [cfg] 代理参数已变更 ...`。
 
 ---
 

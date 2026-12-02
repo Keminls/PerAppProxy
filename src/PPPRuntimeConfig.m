@@ -69,6 +69,8 @@ NSDictionary *PPPProxyDictionaryForProfile(PPPProxyProfile *p, BOOL enabled) {
 
 static pthread_mutex_t g_configLock = PTHREAD_MUTEX_INITIALIZER;
 static PPPRuntimeConfig *g_config = nil;
+static NSString *g_lastProxySignature = nil;
+static BOOL g_lastPublishChanged = NO;
 
 @implementation PPPRuntimeConfig
 
@@ -133,8 +135,21 @@ static PPPRuntimeConfig *g_config = nil;
     fresh.proxyValid        = [profile isValid];
     fresh.proxyDictionary   = PPPProxyDictionaryForProfile(profile, settings.enabled);
 
+    // Signature covers only the parameters that end up in the NSURLSession
+    // proxy dictionary. socketHookEnabled / blockQUIC are read live by the
+    // connect() hook, so toggling them never needs a session rebuild.
+    NSString *signature = [NSString stringWithFormat:
+                           @"%d|%@|%@|%ld|%@|%@",
+                           fresh.enabled, PPPNameForProxyType(fresh.proxyType),
+                           fresh.host, (long)fresh.port,
+                           fresh.username, fresh.password];
+
     pthread_mutex_lock(&g_configLock);
+    BOOL changed = g_lastProxySignature &&
+                   ![g_lastProxySignature isEqualToString:signature];
     g_config = fresh;
+    g_lastProxySignature = [signature copy];
+    g_lastPublishChanged = changed;
     pthread_mutex_unlock(&g_configLock);
 
     if (PPPLogIsVerbose() != settings.verboseLogging) {
@@ -158,6 +173,17 @@ static PPPRuntimeConfig *g_config = nil;
         PPPLogWrite(PPPLogLevelWarning, @"cfg",
                     @"SOCKS5 未启用低级重定向：连接由 CFNetwork 的 SOCKSEnable 处理，DNS 在本机解析（不以 ATYP=DOMAIN 交给代理远端），Cronet/QUIC 请求也不受代理字典约束。若页面或视频打不开，请开启「低级 Socket 重定向」或改用 HTTP 代理类型。");
     }
+    if (changed) {
+        PPPLogWrite(PPPLogLevelWarning, @"cfg",
+                    @"代理参数已变更：已建立的 NSURLSession 仍持有创建时的代理字典，切换不会即时生效。请重启应用（停用/启用插件）让会话重建；或开启「低级 Socket 重定向」，connect() 层每次读取当前配置，可即时生效。");
+    }
+}
+
+BOOL PPPConfigChangedOnLastPublish(void) {
+    pthread_mutex_lock(&g_configLock);
+    BOOL changed = g_lastPublishChanged;
+    pthread_mutex_unlock(&g_configLock);
+    return changed;
 }
 
 @end

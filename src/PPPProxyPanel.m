@@ -662,6 +662,24 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     [settings save];   // persists + publishes the runtime snapshot
     PPPLogWrite(PPPLogLevelInfo, @"panel", @"保存配置: 代理 %@ -> %@ %@",
                 settings.enabled ? @"ON" : @"OFF", profile.typeName, [profile displayAddress]);
+
+    // NSURLSession copies its proxy dictionary at creation time. Changing
+    // type / host / port cannot retroactively update sessions the app already
+    // holds, which looks like "the proxy stopped working until I restarted".
+    // Explain it instead of leaving the user guessing.
+    if (PPPConfigChangedOnLastPublish() && !settings.socketHookEnabled) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"配置已更新"
+            message:@"已建立的 NSURLSession 会继续沿用创建时的代理设置，切换代理类型 / 地址后不会即时生效。\n\n请重启应用（停用再启用插件）让会话重建；或开启「低级 Socket 重定向」——该层每次连接都读取最新配置，可即时生效。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [PPPProxyPanel dismiss];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     [PPPProxyPanel dismiss];
 }
 

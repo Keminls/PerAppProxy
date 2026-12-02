@@ -47,6 +47,16 @@ FOUNDATION_EXPORT NSDictionary * _Nullable PPPProxyDictionaryForProfile(PPPProxy
 /** Standalone snapshot for probing a specific (possibly inactive) profile. */
 + (instancetype)testConfigWithProfile:(PPPProxyProfile *)profile;
 
+/**
+ * YES when the most recent publish changed the effective proxy parameters
+ * (enabled / type / host / port / credentials). NSURLSession copies the proxy
+ * dictionary when the session is created, so such a change cannot affect
+ * sessions that already exist. Callers should tell the user to restart the
+ * app, or to enable low-level redirection (which reads +current on every
+ * connect() and therefore takes effect immediately).
+ */
+FOUNDATION_EXPORT BOOL PPPConfigChangedOnLastPublish(void);
+
 @end
 
 NS_ASSUME_NONNULL_END
