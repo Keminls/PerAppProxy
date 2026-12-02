@@ -156,6 +156,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 @property (nonatomic, strong) UISwitch *socketSwitch;
 @property (nonatomic, strong) UISwitch *quicSwitch;
 @property (nonatomic, strong) UISwitch *verboseSwitch;
+@property (nonatomic, strong) UISwitch *observationSwitch;
 @property (nonatomic, strong) UIButton *saveButton;
 @property (nonatomic, strong) NSMutableArray<NSString *> *statusLines;
 @property (nonatomic, assign) NSUInteger pingGeneration;
@@ -431,13 +432,18 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionDiagnostics: {
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"详细日志";
-                cell.detailTextLabel.text = @"记录每条 connect 的细节";
+                cell.detailTextLabel.text = @"Trace / Debug 级别逐条输出";
                 self.verboseSwitch = [self switchInCell:cell on:settings.verboseLogging
                                                  action:@selector(verboseChanged:)];
             } else if (indexPath.row == 1) {
+                cell.textLabel.text = @"深度连接观测";
+                cell.detailTextLabel.text = @"连接 / DNS / 慢请求看门狗 · 排查完可关闭";
+                self.observationSwitch = [self switchInCell:cell on:settings.observationEnabled
+                                                     action:@selector(observationChanged:)];
+            } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"连接统计";
                 cell.detailTextLabel.text = PPPLogDiagnosticsSummary();
-                cell.detailTextLabel.numberOfLines = 2;
+                cell.detailTextLabel.numberOfLines = 3;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
@@ -467,7 +473,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionAuth:        return 2;
         case PPPSectionStored:      return (NSInteger)[PPPSettings shared].profiles.count + 2;
         case PPPSectionAdvanced:    return 2;
-        case PPPSectionDiagnostics: return 3;
+        case PPPSectionDiagnostics: return 4;
         case PPPSectionCount:       return 0;
     }
     return 0;
@@ -503,10 +509,10 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionMaster:
             return @"代理设置仅对当前应用生效，双指长按可随时重新打开此面板。";
         case PPPSectionAdvanced:
-            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名交给代理远端解析。\nSOCKS5 若不开启低级重定向，连接由 CFNetwork 的 SOCKSEnable 处理：DNS 在本机解析、域名不会交给代理，视频/页面容易失败 —— 此时请改用 HTTP 代理类型，或开启低级重定向。";
+            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
-                    @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。视频无法播放时打开「详细日志」，在「查看运行日志」里检查 SOCKS5 错误码 / HTTP 状态码与失败原因。",
+                    @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录每条 TCP 连接是经代理还是直连、DNS 解析耗时与 IP 列表、以及 5 秒 / 20 秒仍未完成的请求；排查完成后可关闭以省掉开销。点「连接统计」可复制完整诊断报告。",
                     PPPFullVersionString()];
         default:
             return nil;
@@ -547,14 +553,14 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     }
 
     if ((PPPSection)indexPath.section == PPPSectionDiagnostics) {
-        if (indexPath.row == 1) {
+        if (indexPath.row == 2) {
             [UIPasteboard generalPasteboard].string = PPPLogDiagnosticsReport();
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已复制"
                                                                           message:@"诊断摘要已复制到剪贴板"
                                                                    preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:alert animated:YES completion:nil];
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 3) {
             PPPLogViewController *logVC = [[PPPLogViewController alloc] init];
             [self.navigationController pushViewController:logVC animated:YES];
         }
@@ -595,6 +601,13 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     PPPSettings *settings = [PPPSettings shared];
     settings.verboseLogging = control.on;
     [settings publish];   // also flips PPPLogSetVerbose
+}
+
+- (void)observationChanged:(UISwitch *)control {
+    PPPSettings *settings = [PPPSettings shared];
+    settings.observationEnabled = control.on;
+    [settings publish];   // publishes immediately; connect() reads it live
+    PPPLogWrite(PPPLogLevelInfo, @"diag", @"深度连接观测 %@", control.on ? @"开启" : @"关闭");
 }
 
 - (void)infoTapped:(UIButton *)sender {

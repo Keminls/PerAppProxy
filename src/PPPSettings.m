@@ -94,6 +94,7 @@ static NSString * const kSocket   = @"PPP.socketHookEnabled";
 static NSString * const kQUIC     = @"PPP.blockQUIC";
 static NSString * const kCalls    = @"PPP.proxyCalls";
 static NSString * const kVerbose  = @"PPP.verboseLogging";
+static NSString * const kObserve = @"PPP.observationEnabled";
 static NSString * const kProfiles = @"PPP.profiles";
 static NSString * const kActive   = @"PPP.activeIndex";
 
@@ -138,6 +139,9 @@ static NSString * const kActive   = @"PPP.activeIndex";
     _blockQUIC          = [_defaults objectForKey:[self keyFor:kQUIC]]    ? [_defaults boolForKey:[self keyFor:kQUIC]]    : YES;
     _proxyCalls         = [_defaults objectForKey:[self keyFor:kCalls]]   ? [_defaults boolForKey:[self keyFor:kCalls]]   : NO;
     _verboseLogging     = [_defaults objectForKey:[self keyFor:kVerbose]] ? [_defaults boolForKey:[self keyFor:kVerbose]] : NO;
+    // Diagnostics are ON by default while we are chasing the X stall; the
+    // panel has a switch to turn them off once the issue is understood.
+    _observationEnabled = [_defaults objectForKey:[self keyFor:kObserve]] ? [_defaults boolForKey:[self keyFor:kObserve]] : YES;
     _activeIndex        = [_defaults objectForKey:[self keyFor:kActive]]  ? [_defaults integerForKey:[self keyFor:kActive]] : 0;
 
     NSArray *stored = [_defaults arrayForKey:[self keyFor:kProfiles]];
@@ -167,6 +171,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     [_defaults setBool:_blockQUIC         forKey:[self keyFor:kQUIC]];
     [_defaults setBool:_proxyCalls        forKey:[self keyFor:kCalls]];
     [_defaults setBool:_verboseLogging    forKey:[self keyFor:kVerbose]];
+    [_defaults setBool:_observationEnabled forKey:[self keyFor:kObserve]];
     [_defaults setInteger:_activeIndex    forKey:[self keyFor:kActive]];
 
     NSMutableArray *raw = [NSMutableArray arrayWithCapacity:_profiles.count];
@@ -177,9 +182,9 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // NSUserDefaults writes asynchronously; synchronize makes the change visible
     // immediately to any code path that reads defaults on another thread.
     [_defaults synchronize];
-    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d active=%ld profiles=%lu",
+    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d obs=%d active=%ld profiles=%lu",
            _enabled, _socketHookEnabled, _blockQUIC, _verboseLogging,
-           (long)_activeIndex, (unsigned long)_profiles.count);
+           _observationEnabled, (long)_activeIndex, (unsigned long)_profiles.count);
     [self publish];
 }
 

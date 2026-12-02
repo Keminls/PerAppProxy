@@ -30,6 +30,7 @@ FOUNDATION_EXPORT NSDictionary * _Nullable PPPProxyDictionaryForProfile(PPPProxy
 @property (nonatomic, readonly) BOOL socketHookEnabled;
 @property (nonatomic, readonly) BOOL blockQUIC;
 @property (nonatomic, readonly) BOOL verboseLogging;
+@property (nonatomic, readonly) BOOL observationEnabled;
 
 @property (nonatomic, readonly) BOOL proxyValid;
 @property (nonatomic, readonly) PPPProxyType proxyType;

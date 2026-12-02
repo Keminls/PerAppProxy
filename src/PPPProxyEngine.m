@@ -6,6 +6,7 @@
 
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <dispatch/dispatch.h>
 #import <dlfcn.h>
 
 #pragma mark - Swizzling helper (handles inherited implementations)
@@ -58,7 +59,9 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 /** Getter is the last line of defence: even a configuration the app built by
  *  hand reports our dictionary whenever NSURLSession reads the property. */
 - (NSDictionary *)ppp_connectionProxyDictionary {
-    NSDictionary *ours = [PPPRuntimeConfig current].proxyDictionary;
+    PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
+    if (cfg.observationEnabled) PPPLogRecordProxyDictionaryRead();
+    NSDictionary *ours = cfg.proxyDictionary;
     if (ours) {
         // Verbose mode used to NSLog the entire dictionary on every getter
         // call (300+ multi-line entries in 25s). Throttle to one line / 10s.
@@ -89,6 +92,7 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 @implementation NSURLSession (PPPProxyHooks)
 
 + (NSURLSession *)ppp_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration {
+    if ([PPPRuntimeConfig current].observationEnabled) PPPLogRecordSessionCreated();
     [PPPProxyEngine applyProxyToConfiguration:configuration];
     return [self ppp_sessionWithConfiguration:configuration];
 }
@@ -96,8 +100,65 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 + (NSURLSession *)ppp_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration
                                       delegate:(nullable id<NSURLSessionDelegate>)delegate
                                  delegateQueue:(nullable NSOperationQueue *)queue {
+    if ([PPPRuntimeConfig current].observationEnabled) PPPLogRecordSessionCreated();
     [PPPProxyEngine applyProxyToConfiguration:configuration];
     return [self ppp_sessionWithConfiguration:configuration delegate:delegate delegateQueue:queue];
+}
+
+@end
+
+#pragma mark - Request-level watchdog (read-only diagnostics)
+
+/**
+ * A request can stall for ~20s AFTER the TCP connection is established (for
+ * example the proxy's CONNECT tunnel waiting on the remote host). connect()
+ * cannot observe that. This hook only times requests, never alters them.
+ *
+ * NSURLSessionTask is a class cluster: a concrete class may override -resume
+ * without calling super, in which case this simply produces no log (never a
+ * crash). All ObjC access is @try/@catch protected and the watchdog keeps a
+ * weak reference so it cannot extend a task's lifetime.
+ */
+@interface NSURLSessionTask (PPPRequestWatchdog)
+@end
+
+@implementation NSURLSessionTask (PPPRequestWatchdog)
+
+- (void)ppp_resume {
+    [self ppp_resume];  // swizzled -> original implementation
+
+    if (![PPPRuntimeConfig current].observationEnabled) return;
+    @try {
+        NSURLRequest *request = self.originalRequest ?: self.currentRequest;
+        NSString *host = request.URL.host;
+        if (!host.length) return;
+        NSString *method = request.HTTPMethod ?: @"GET";
+
+        // Only one watchdog per host per 3s: the common path stays cheap.
+        if (!PPPLogShouldSample([NSString stringWithFormat:@"req-%@-%@", method, host], 3.0)) {
+            return;
+        }
+        PPPLogWrite(PPPLogLevelDebug, @"req", @"发起 %@ %@", method, host);
+
+        __weak NSURLSessionTask *weakTask = self;
+        NSString *slowKey = [NSString stringWithFormat:@"slow-%@", host];
+        for (NSNumber *checkpoint in @[@5.0, @20.0]) {
+            double delay = checkpoint.doubleValue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+                @autoreleasepool {
+                    @try {
+                        NSURLSessionTask *task = weakTask;
+                        if (!task || task.state != NSURLSessionTaskStateRunning) return;
+                        if (!PPPLogShouldSample(slowKey, 10.0)) return;
+                        PPPLogWrite(PPPLogLevelWarning, @"req",
+                                    @"请求 %.0f 秒仍未完成: %@ %@ (state=Running；卡顿发生在连接建立之后)",
+                                    delay, method, host);
+                    } @catch (NSException *exception) { (void)exception; }
+                }
+            });
+        }
+    } @catch (NSException *exception) { (void)exception; }
 }
 
 @end
@@ -156,6 +217,9 @@ static CFDictionaryRef ppp_CFNetworkCopySystemProxySettings(void) {
         PPPSwizzle(sessionClass, @selector(sessionWithConfiguration:delegate:delegateQueue:),
                    @selector(ppp_sessionWithConfiguration:delegate:delegateQueue:), YES);
 
+        // Request-level watchdog. Read-only; see the category above.
+        PPPSwizzle([NSURLSessionTask class], @selector(resume), @selector(ppp_resume), NO);
+
         struct rebinding rebindings[] = {
             { "CFNetworkCopySystemProxySettings",
               (void *)ppp_CFNetworkCopySystemProxySettings,
@@ -169,7 +233,7 @@ static CFDictionaryRef ppp_CFNetworkCopySystemProxySettings(void) {
         }
 
         PPPLogWrite(PPPLogLevelInfo, @"hook",
-                    @"NSURLSession proxy engine installed (CFNetwork orig=%@)",
+                    @"NSURLSession proxy engine installed (CFNetwork orig=%@) | 请求看门狗已挂载，受「深度连接观测」开关控制",
                     ppp_orig_CFNetworkCopySystemProxySettings ? @"OK" : @"MISSING");
     });
 }

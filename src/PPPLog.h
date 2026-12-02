@@ -32,6 +32,32 @@ FOUNDATION_EXPORT void PPPLogThrottled(NSString *key, NSTimeInterval minInterval
                                        PPPLogLevel level, NSString *tag,
                                        NSString *format, ...) NS_FORMAT_FUNCTION(5, 6);
 
+#pragma mark - Passive observation (works even when low-level redirection is OFF)
+
+/**
+ * Cheap sampling gate for hot paths. Returns YES at most once per key per
+ * minInterval, so callers can avoid building an NSString on every connect().
+ * Do NOT use PPPLogThrottled for this: variadic arguments are evaluated
+ * before the call, which would construct the string anyway.
+ */
+FOUNDATION_EXPORT BOOL PPPLogShouldSample(NSString *key, NSTimeInterval minInterval);
+
+/**
+ * Account for one TCP connect() observed while TCP redirection is disabled.
+ * This never alters the connection. sampleLine is nil unless the caller
+ * decided (via PPPLogShouldSample) to record a human-readable detail line.
+ */
+FOUNDATION_EXPORT void PPPLogRecordObservedConnect(BOOL viaProxy, int result, int errorNumber,
+                                                   double milliseconds,
+                                                   NSString * _Nullable sampleLine);
+
+/** Account for one getaddrinfo() call, including failures and slow lookups. */
+FOUNDATION_EXPORT void PPPLogRecordDNS(int rc, NSUInteger addressCount,
+                                       double milliseconds, NSString * _Nullable sampleLine);
+
+FOUNDATION_EXPORT void PPPLogRecordSessionCreated(void);
+FOUNDATION_EXPORT void PPPLogRecordProxyDictionaryRead(void);
+
 #pragma mark - Connection accounting
 
 FOUNDATION_EXPORT void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,

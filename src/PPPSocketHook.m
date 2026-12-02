@@ -110,30 +110,41 @@ void PPPSocketHookInvalidateCache(void) {
 static int ppp_getaddrinfo(const char *hostname, const char *service,
                            const struct addrinfo *hints, struct addrinfo **res) {
     if (!ppp_orig_getaddrinfo) return EAI_FAIL;
+
+    double start = PPPMonotonicSeconds();
     int rc = ppp_orig_getaddrinfo(hostname, service, hints, res);
-    if (rc != 0 || !res || !*res || ppp_bypass || !hostname ||
-        ppp_is_numeric_host(hostname)) {
-        return rc;
-    }
+    double ms = (PPPMonotonicSeconds() - start) * 1000.0;
+
+    // Our own resolver calls are marked with ppp_bypass, and numeric literals
+    // are not DNS lookups at all (they return immediately from inet_pton).
+    if (ppp_bypass || !hostname || ppp_is_numeric_host(hostname)) return rc;
 
     NSString *name = [NSString stringWithUTF8String:hostname];
     if (!name.length || name.length > 253) return rc;
 
     NSMutableArray<NSArray<NSString *> *> *pairs = [NSMutableArray arrayWithCapacity:4];
+    NSMutableArray<NSString *> *ips = [NSMutableArray arrayWithCapacity:4];
+    NSUInteger ipv6Count = 0;
     char ip[INET6_ADDRSTRLEN];
     int count = 0;
-    for (struct addrinfo *ai = *res; ai && count < 8; ai = ai->ai_next, count++) {
-        const void *src = NULL;
-        if (ai->ai_family == AF_INET && ai->ai_addr) {
-            src = &((struct sockaddr_in *)ai->ai_addr)->sin_addr;
-        } else if (ai->ai_family == AF_INET6 && ai->ai_addr) {
-            src = &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr;
-        } else {
-            continue;
+    if (rc == 0 && res && *res) {
+        for (struct addrinfo *ai = *res; ai && count < 8; ai = ai->ai_next, count++) {
+            const void *src = NULL;
+            if (ai->ai_family == AF_INET && ai->ai_addr) {
+                src = &((struct sockaddr_in *)ai->ai_addr)->sin_addr;
+            } else if (ai->ai_family == AF_INET6 && ai->ai_addr) {
+                src = &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr;
+                ipv6Count++;
+            } else {
+                continue;
+            }
+            if (!inet_ntop(ai->ai_family, src, ip, sizeof(ip))) continue;
+            NSString *key = [NSString stringWithUTF8String:ip];
+            if (key) {
+                [pairs addObject:@[key, name]];
+                [ips addObject:key];
+            }
         }
-        if (!inet_ntop(ai->ai_family, src, ip, sizeof(ip))) continue;
-        NSString *key = [NSString stringWithUTF8String:ip];
-        if (key) [pairs addObject:@[key, name]];
     }
 
     if (pairs.count) {
@@ -142,8 +153,26 @@ static int ppp_getaddrinfo(const char *hostname, const char *service,
         if (g_dnsMap.count > 512) [g_dnsMap removeAllObjects];
         for (NSArray<NSString *> *pair in pairs) g_dnsMap[pair[0]] = pair[1];
         pthread_mutex_unlock(&g_dnsLock);
-        PPPLogTrace(@"DNS %@ -> %lu address(es)", name, (unsigned long)pairs.count);
     }
+
+    // The IP->hostname map above is functional (SOCKS5 ATYP=DOMAIN) and must
+    // always run. Only the diagnostics below follow the observation switch.
+    if (![PPPRuntimeConfig current].observationEnabled) return rc;
+
+    // DNS latency is a prime suspect for "an API takes ~20s". Sampling keeps
+    // the hot path cheap; failures and slow lookups are escalated to Warning
+    // inside PPPLogRecordDNS so they are visible even without verbose logging.
+    NSString *sample = nil;
+    if (PPPLogShouldSample([NSString stringWithFormat:@"dns-%@", name], 3.0)) {
+        if (rc != 0) {
+            sample = [NSString stringWithFormat:@"DNS 失败 %@ rc=%d (%.0fms)", name, rc, ms];
+        } else {
+            sample = [NSString stringWithFormat:@"DNS %@ → %lu 地址 (IPv6 %lu) %.0fms [%@]",
+                      name, (unsigned long)ips.count, (unsigned long)ipv6Count, ms,
+                      [ips componentsJoinedByString:@", "]];
+        }
+    }
+    PPPLogRecordDNS(rc, ips.count, ms, sample);
     return rc;
 }
 
@@ -499,6 +528,93 @@ static void ppp_breaker_record(BOOL success) {
     }
 }
 
+#pragma mark - Passive connection observation
+
+static NSString *ppp_errno_description(int e) {
+    switch (e) {
+        case 0:            return @"ok";
+        case EINPROGRESS:  return @"连接中(EINPROGRESS)";
+        case ECONNREFUSED: return @"连接被拒绝";
+        case ETIMEDOUT:    return @"连接超时";
+        case ENETUNREACH:  return @"网络不可达";
+        case EHOSTUNREACH: return @"主机不可达";
+        default:           return [NSString stringWithFormat:@"errno=%d", e];
+    }
+}
+
+/** Cheap "did CFNetwork route this connection to our proxy?" check. Numeric
+ *  proxy hosts (the common case) need no DNS and no lock at all. */
+static BOOL ppp_is_proxy_endpoint(const struct sockaddr *addr, PPPRuntimeConfig *cfg) {
+    if (!addr || !cfg || !cfg.proxyValid) return NO;
+    if (ppp_port(addr) != (int)cfg.port) return NO;
+    const char *host = cfg.host.UTF8String;
+    if (!host || !*host) return NO;
+    if (addr->sa_family == AF_INET) {
+        struct in_addr a;
+        if (inet_pton(AF_INET, host, &a) == 1) {
+            return a.s_addr == ((const struct sockaddr_in *)addr)->sin_addr.s_addr;
+        }
+    } else if (addr->sa_family == AF_INET6) {
+        struct in6_addr a;
+        if (inet_pton(AF_INET6, host, &a) == 1) {
+            return memcmp(&a, &((const struct sockaddr_in6 *)addr)->sin6_addr, 16) == 0;
+        }
+    }
+    // Domain-name proxy host: fall back to the cached resolver (one lookup).
+    struct sockaddr_storage proxy;
+    socklen_t proxyLen = 0;
+    if (ppp_resolve_proxy(cfg.host, cfg.port, &proxy, &proxyLen)) {
+        return ppp_sockaddr_equal(addr, (const struct sockaddr *)&proxy);
+    }
+    return NO;
+}
+
+/**
+ * Observe a TCP connect() WITHOUT changing it. This is the only diagnostics
+ * channel when "低级 Socket 重定向" is off — previously those logs were
+ * completely empty, which made "X stalls for ~20s" impossible to diagnose.
+ *
+ * Every NSString is built only after PPPLogShouldSample() passes, so the
+ * common path costs little more than the original connect() syscall.
+ */
+static int ppp_passive_connect(int fd, const struct sockaddr *addr, socklen_t length,
+                               PPPRuntimeConfig *cfg, int socketType) {
+    if (!ppp_orig_connect) { errno = EIO; return -1; }
+    if (!cfg.observationEnabled) {
+        return ppp_orig_connect(fd, addr, length);   // zero overhead when off
+    }
+    if (socketType != SOCK_STREAM || !addr ||
+        (addr->sa_family != AF_INET && addr->sa_family != AF_INET6) ||
+        ppp_is_loopback(addr)) {
+        return ppp_orig_connect(fd, addr, length);
+    }
+
+    int port = ppp_port(addr);
+    BOOL viaProxy = ppp_is_proxy_endpoint(addr, cfg);
+
+    double start = PPPMonotonicSeconds();
+    int rc = ppp_orig_connect(fd, addr, length);
+    int savedErrno = errno;
+    double ms = (PPPMonotonicSeconds() - start) * 1000.0;
+
+    NSString *sample = nil;
+    NSString *ip = ppp_ip_string(addr) ?: @"?";
+    if (PPPLogShouldSample([NSString stringWithFormat:@"obs-%@:%d", ip, port], 3.0)) {
+        NSString *host = ppp_hostname_for_addr(addr);
+        NSString *endpoint = host.length
+            ? [NSString stringWithFormat:@"%@ (%@:%d)", host, ip, port]
+            : [NSString stringWithFormat:@"%@:%d", ip, port];
+        sample = [NSString stringWithFormat:@"%@ → %@ · %@ · %.1fms",
+                  endpoint,
+                  viaProxy ? @"经代理" : @"直连/绕过代理",
+                  (rc == 0) ? @"ok" : ppp_errno_description(savedErrno),
+                  ms];
+    }
+    PPPLogRecordObservedConnect(viaProxy, rc, savedErrno, ms, sample);
+    errno = savedErrno;
+    return rc;
+}
+
 #pragma mark - connect() replacement
 
 static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
@@ -525,12 +641,15 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
     // Independent of socketHookEnabled on purpose.
     if (socketType == SOCK_DGRAM) {
         if (cfg.blockQUIC && destinationPort == 443) {
-            NSString *endpoint = [NSString stringWithFormat:@"%@:%d",
-                                  ppp_ip_string(addr) ?: @"?", destinationPort];
+            NSString *ip = ppp_ip_string(addr) ?: @"?";
+            NSString *host = ppp_hostname_for_addr(addr);
+            NSString *endpoint = [NSString stringWithFormat:@"%@:%d", ip, destinationPort];
             PPPLogRecordBlockedQUIC(endpoint);
             PPPLogThrottled([NSString stringWithFormat:@"quic-%@", endpoint], 3.0,
                             PPPLogLevelInfo, @"net",
-                            @"阻断 QUIC UDP/443 → %@", endpoint);
+                            @"阻断 QUIC UDP/443 → %@%@", endpoint,
+                            host.length ? [NSString stringWithFormat:@" [%@]", host]
+                                        : @" (未命中域名反查：本机 DNS 已解析为 IP)");
             errno = ECONNREFUSED;
             return -1;
         }
@@ -539,9 +658,10 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
 
     // TCP proxying is the experimental opt-in part. With this off we still
     // block QUIC above, but every TCP connect goes through untouched and is
-    // (hopefully) handled by NSURLSession's connectionProxyDictionary.
+    // handled by NSURLSession's connectionProxyDictionary. We still OBSERVE
+    // each connection so the app's behaviour can be diagnosed from the log.
     if (!cfg.socketHookEnabled || !cfg.proxyValid) {
-        return ppp_orig_connect(fd, addr, length);
+        return ppp_passive_connect(fd, addr, length, cfg, socketType);
     }
 
     if (socketType != SOCK_STREAM ||
@@ -571,6 +691,11 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
     NSString *target = hostname.length
         ? [NSString stringWithFormat:@"%@:%d", hostname, destinationPort]
         : [NSString stringWithFormat:@"%@:%d", ppp_ip_string(addr) ?: @"?", destinationPort];
+    if (!hostname.length) {
+        PPPLogThrottled([NSString stringWithFormat:@"no-domain-%@", target], 8.0,
+                        PPPLogLevelWarning, @"net",
+                        @"域名反查未命中，将以 IP 交给代理（可能被本机 DNS 污染）: %@", target);
+    }
 
     // Handshakes must never block for the kernel's default TCP timeout
     // (which can be ~75s). If we cannot make the fd non-blocking, bail out
@@ -608,9 +733,16 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
         }
         if (!failure) {
             NSString *handshakeError = nil;
+            double handshakeStart = PPPMonotonicSeconds();
             if (ppp_handshake(fd, addr, hostname, cfg, deadline, &handshakeError) != 0) {
                 failure = handshakeError ?: @"代理握手失败";
             }
+            double handshakeMs = (PPPMonotonicSeconds() - handshakeStart) * 1000.0;
+            PPPLogThrottled(@"handshake-detail", 2.0, PPPLogLevelDebug, @"net",
+                            @"代理协商 %@ 耗时 %.1fms ATYP=%@ 结果=%@",
+                            target, handshakeMs,
+                            hostname.length ? @"DOMAIN" : @"IP",
+                            failure ?: @"成功");
         }
     }
 

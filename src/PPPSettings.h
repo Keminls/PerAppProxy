@@ -40,6 +40,7 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
 @property (nonatomic, assign) BOOL blockQUIC;          // fail UDP/443 to force TCP fallback
 @property (nonatomic, assign) BOOL proxyCalls;         // reserved: proxy for call/streaming subsystems
 @property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
+@property (nonatomic, assign) BOOL observationEnabled; // passive connect/DNS/request watchdog (toggle off after debugging)
 @property (nonatomic, strong) NSMutableArray<PPPProxyProfile *> *profiles;
 @property (nonatomic, assign) NSInteger activeIndex;
 
