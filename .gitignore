@@ -1,0 +1,21 @@
+# Build outputs
+build/
+*.dylib
+*.zip
+*.deb
+*.ipa
+
+# Theos (if you ever convert this into a tweak)
+.theos/
+packages/
+
+# macOS / editor
+.DS_Store
+xcuserdata/
+*.xcworkspace
+DerivedData/
+
+# Never commit decrypted app binaries or signing material
+*.p12
+*.mobileprovision
+*_entitlements.plist

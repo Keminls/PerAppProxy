@@ -1,0 +1,88 @@
+name: Build PerAppProxy
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      deployment_target:
+        description: '最低 iOS 版本 (deployment target)'
+        required: false
+        default: '15.0'
+      ipa_url:
+        description: '可选：自己准备的已解密 IPA 直链，填写后额外产出注入好的 IPA'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 编译 arm64 dylib
+    runs-on: macos-15          # GitHub-hosted macOS runner ships full Xcode + iOS SDK
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 选择 Xcode / 打印 SDK
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort | tail -1 || true)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: 安装 ldid (ad-hoc 签名，可选)
+        run: brew install ldid || true
+
+      - name: 编译 + 打包
+        env:
+          DEPLOYMENT_TARGET: ${{ inputs.deployment_target || '15.0' }}
+        run: make package
+
+      - name: 校验产物
+        run: |
+          make verify
+          ls -lh build
+
+      - name: 上传 dylib / zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: PerAppProxy-dylib
+          path: |
+            build/PerAppProxy.dylib
+            build/PerAppProxy.zip
+          if-no-files-found: error
+
+      - name: （可选）注入到自建 IPA
+        if: ${{ inputs.ipa_url != '' }}
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: bash scripts/patch_ipa.sh "$IPA_URL" build/PerAppProxy.dylib
+
+      - name: 上传注入后的 IPA
+        if: ${{ inputs.ipa_url != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Proxied-IPA
+          path: build/*.ipa
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PerAppProxy ${{ github.ref_name }}
+          body: |
+            产物：
+            - `PerAppProxy.dylib` — 直接导入 TrollFools / LiveContainer Tweaks
+            - `PerAppProxy.zip` — 打包好的 dylib
+
+            双指长按呼出设置面板。详见 README。
+          files: |
+            build/PerAppProxy.dylib
+            build/PerAppProxy.zip
