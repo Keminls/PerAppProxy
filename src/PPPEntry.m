@@ -1,6 +1,7 @@
 #import "PPPProxyEngine.h"
 #import "PPPSocketHook.h"
 #import "PPPGestureTrigger.h"
+#import "PPPAVRelay.h"
 #import "PPPSettings.h"
 #import "PPPRuntimeConfig.h"
 #import "PPPLog.h"
@@ -36,6 +37,7 @@ static void PPPInitialize(void) {
             [[PPPSettings shared] reload];   // also publishes the runtime snapshot
             [PPPProxyEngine install];
             [PPPSocketHook install];
+            PPPAVRelayInstall();   // no-op unless 「视频代理转发」 is enabled
 
             PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
             PPPLogWrite(PPPLogLevelInfo, @"init",

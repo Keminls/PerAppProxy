@@ -59,6 +59,7 @@ NSDictionary *PPPProxyDictionaryForProfile(PPPProxyProfile *p, BOOL enabled) {
 @property (nonatomic, readwrite) BOOL blockQUIC;
 @property (nonatomic, readwrite) BOOL verboseLogging;
 @property (nonatomic, readwrite) BOOL observationEnabled;
+@property (nonatomic, readwrite) BOOL videoRelayEnabled;
 @property (nonatomic, readwrite) BOOL proxyValid;
 @property (nonatomic, readwrite) PPPProxyType proxyType;
 @property (nonatomic, readwrite, copy) NSString *host;
@@ -82,6 +83,7 @@ static BOOL g_lastPublishChanged = NO;
         _blockQUIC = YES;
         _verboseLogging = NO;
         _observationEnabled = YES;
+        _videoRelayEnabled = NO;
         _proxyValid = NO;
         _proxyType = PPPProxyTypeSOCKS5;
         _host = @"";
@@ -129,6 +131,7 @@ static BOOL g_lastPublishChanged = NO;
     fresh.blockQUIC         = settings.blockQUIC;
     fresh.verboseLogging    = settings.verboseLogging;
     fresh.observationEnabled = settings.observationEnabled;
+    fresh.videoRelayEnabled = settings.videoRelayEnabled;
     fresh.proxyType         = profile.type;
     fresh.host              = [profile.host stringByTrimmingCharactersInSet:
                                [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
@@ -166,12 +169,13 @@ static BOOL g_lastPublishChanged = NO;
                 PPPNameForProxyType(fresh.proxyType), fresh.host,
                 (long)fresh.port, fresh.proxyValid);
     PPPLogWrite(PPPLogLevelInfo, @"cfg",
-                @"能力: TCP代理=%@ QUIC阻断=%@ DNS=%@ 观测=%@ verbose=%d",
+                @"能力: TCP代理=%@ QUIC阻断=%@ DNS=%@ 观测=%@ 视频转发=%@ verbose=%d",
                 (fresh.enabled && fresh.socketHookEnabled) ? @"开" : @"关",
                 (fresh.enabled && fresh.blockQUIC) ? @"开" : @"关",
                 (fresh.enabled && fresh.socketHookEnabled)
                     ? @"代理远端(域名还原)" : @"本机(CFNetwork)",
-                fresh.observationEnabled ? @"开" : @"关", fresh.verboseLogging);
+                fresh.observationEnabled ? @"开" : @"关",
+                fresh.videoRelayEnabled ? @"开" : @"关", fresh.verboseLogging);
     if (fresh.enabled && fresh.proxyType == PPPProxyTypeSOCKS5 &&
         !fresh.socketHookEnabled) {
         PPPLogWrite(PPPLogLevelWarning, @"cfg",

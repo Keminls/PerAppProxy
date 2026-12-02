@@ -2,6 +2,7 @@
 #import "PPPSettings.h"
 #import "PPPRuntimeConfig.h"
 #import "PPPSocketHook.h"
+#import "PPPAVRelay.h"
 #import "PPPLog.h"
 #import "PPPVersion.h"
 
@@ -156,6 +157,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 @property (nonatomic, strong) UISwitch *masterSwitch;
 @property (nonatomic, strong) UISwitch *socketSwitch;
 @property (nonatomic, strong) UISwitch *quicSwitch;
+@property (nonatomic, strong) UISwitch *videoRelaySwitch;
 @property (nonatomic, strong) UISwitch *verboseSwitch;
 @property (nonatomic, strong) UISwitch *observationSwitch;
 @property (nonatomic, strong) UIButton *saveButton;
@@ -438,11 +440,16 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
                 cell.detailTextLabel.text = @"SOCKS5 建议开启 · 接管 Cronet / 视频流";
                 self.socketSwitch = [self switchInCell:cell on:settings.socketHookEnabled
                                                 action:@selector(socketChanged:)];
-            } else {
+            } else if (indexPath.row == 1) {
                 cell.textLabel.text = @"阻断 QUIC (UDP/443)";
                 cell.detailTextLabel.text = @"独立于低级重定向生效";
                 self.quicSwitch = [self switchInCell:cell on:settings.blockQUIC
                                               action:@selector(quicChanged:)];
+            } else {
+                cell.textLabel.text = @"视频代理转发（实验）";
+                cell.detailTextLabel.text = @"AVPlayer/AVURLAsset 改走 NSURLSession · 默认关";
+                self.videoRelaySwitch = [self switchInCell:cell on:settings.videoRelayEnabled
+                                                    action:@selector(videoRelayChanged:)];
             }
             break;
         }
@@ -489,7 +496,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionConnection:  return 3;
         case PPPSectionAuth:        return 2;
         case PPPSectionStored:      return (NSInteger)[PPPSettings shared].profiles.count + 2;
-        case PPPSectionAdvanced:    return 2;
+        case PPPSectionAdvanced:    return 3;
         case PPPSectionDiagnostics: return 4;
         case PPPSectionCount:       return 0;
     }
@@ -528,7 +535,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionConnection:
             return @"Ping 会同时 CONNECT 两个目标：固定基准 www.google.com + 上方「对照域名」。基准 10ms 而对照域名几秒甚至超时 → 代理服务端对该域名的分流/出口节点慢，不是插件注入问题。把对照域名改成当前 App 卡住的接口域名（如 api.twitter.com / video.twimg.com）再点保存，即可定位。";
         case PPPSectionAdvanced:
-            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。";
+            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。\n\n「视频代理转发（实验）」针对 X 这类由 AVFoundation 播放视频的 App：它既不读代理字典、也不经过可 hook 的 BSD socket，视频必然直连失败。开启后把 AVURLAsset 的 http(s) 改成自定义 scheme，由本插件的 NSURLSession（已注入代理）代为加载，支持 Range 拖动与 HLS。仅对开启后新打开的视频生效；若出现播放异常，关掉此开关即可完全恢复原行为。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
                     @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录请求最终结果（区分网络成功 / 4xx-5xx 业务错误 / -999 取消 / 结果未知）、TCP 连接是否经代理、DNS 耗时，并识别 WebSocket 长连接。\n⚠ 若出现闪退，先关闭此开关：它会同时停掉请求看门狗、连接观测、Ping 对照探测与启动诊断，只保留代理注入本身。\n点「连接统计」复制完整报告，内含「请求耗时」「本次判读」与「BSD socket 层覆盖率」结论。",
@@ -614,6 +621,17 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     PPPSettings *settings = [PPPSettings shared];
     settings.blockQUIC = control.on;
     [settings publish];
+}
+
+- (void)videoRelayChanged:(UISwitch *)control {
+    PPPSettings *settings = [PPPSettings shared];
+    settings.videoRelayEnabled = control.on;
+    [settings publish];
+    if (control.on) PPPAVRelayInstall();   // idempotent; hooks install once
+    PPPLogWrite(PPPLogLevelInfo, @"diag", @"视频代理转发 %@%@",
+                control.on ? @"开启" : @"关闭",
+                control.on ? @"（仅对之后新打开的视频生效，请重新进入播放）"
+                           : @"（恢复系统原生加载）");
 }
 
 - (void)verboseChanged:(UISwitch *)control {

@@ -38,7 +38,12 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
 @property (nonatomic, assign) BOOL enabled;             // "使用代理" master switch
 @property (nonatomic, assign) BOOL socketHookEnabled;  // low-level connect() redirection (experimental, default OFF)
 @property (nonatomic, assign) BOOL blockQUIC;          // fail UDP/443 to force TCP fallback
-@property (nonatomic, assign) BOOL proxyCalls;         // reserved: proxy for call/streaming subsystems
+@property (nonatomic, assign) BOOL proxyCalls;         // reserved: proxy for call subsystems
+/** Experimental: route AVFoundation (AVURLAsset/AVPlayer) media through our
+ *  NSURLSession via AVAssetResourceLoaderDelegate. Needed for apps whose video
+ *  stack bypasses both connectionProxyDictionary and the BSD socket hook.
+ *  Default OFF — installs no AVFoundation hooks at all when disabled. */
+@property (nonatomic, assign) BOOL videoRelayEnabled;
 @property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
 @property (nonatomic, assign) BOOL observationEnabled; // passive connect/DNS/request watchdog (toggle off after debugging)
 /** Second CONNECT target for the latency probe. Baseline is fixed to www.google.com.

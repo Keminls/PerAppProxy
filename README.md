@@ -232,7 +232,7 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 
 这是本方案最需要坦诚的部分，**YouTube 是最难的目标**：
 
-1. **NSURLSession 层只覆盖走 NSURLSession 的请求**。`WKWebView`、`SFSafariViewController`、`AVPlayer` 的 HLS 视频流运行在独立进程 / 独立网络栈，进程内 hook 完全够不到。
+1. **NSURLSession 层只覆盖走 NSURLSession 的请求**。`WKWebView`、`SFSafariViewController` 运行在独立进程 / 独立网络栈，进程内 hook 完全够不到。**`AVPlayer` / `AVURLAsset` 的视频加载也不读 `connectionProxyDictionary`**，且系统库的 `connect()` 因 arm64e + dyld chained fixups 无法被经典 fishhook 重绑 —— 这就是 X 这类 App「列表/图片正常、视频一定无法播放」的根因。dev.19 起提供实验开关「视频代理转发」：把 AVURLAsset 的 http(s) 改成自定义 scheme，借 `AVAssetResourceLoaderDelegate` 由本插件自己的 NSURLSession（已注入代理字典）代为取数据，从而把视频流量搬进可代理的栈。默认关闭，关闭时不安装任何 AVFoundation hook。
 2. **YouTube 主要用 Google Cronet（QUIC / HTTP3 + gRPC）**，不经过 `NSURLSession`。要覆盖它必须打开「低级 Socket 重定向」并阻断 QUIC，让流量回退到 TCP —— 即便如此也不保证 100%。
 3. **QUIC 是 UDP**，HTTP / SOCKS TCP 代理无法承载，只能阻断 UDP/443 促其回退。仅拦截 `connect()` 过的 socket；使用 `sendto` 的 UDP 路径可能漏掉。
 4. **证书绑定**：YouTube / Google 部分接口做 pinning，经代理后可能校验失败。
@@ -270,6 +270,7 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 | 新版偶发闪退 | **先关「深度连接观测」**（同时停掉请求看门狗 / 连接观测 / Ping 对照 / 启动诊断，只留代理注入）。dev.18 已把 12 个并发定时器改成单条递归链、给 Ping 后台 block 加 `@try/@catch`、给自动 Ping 加节流。若仍复现请提供设备 `.ips` 崩溃堆栈与闪退时机 |
 | X 有时能用、大部分时候卡，一个接口 ~20 秒才返回，列表等 1 分多钟 | 打开「深度连接观测」+「详细日志」复现，看 `[req] 完成/失败 ... 耗时 + 错误码`、诊断报告「请求耗时 / 本次判读」与「BSD socket 层覆盖率」，并用 Ping 双探针对比基准域名与卡住的域名。dev.17 真机复测两者都是个位数毫秒、无任何 >20s 请求 → 卡顿未复现，见下方「dev.18」 |
 | 日志里出现 `[obs] ... 直连/绕过代理` | 该 TCP 连接没有走代理字典（Cronet / 独立网络栈 / 系统服务），字典层覆盖不到；开启「低级 Socket 重定向」接管 |
+| 列表 / 图片 / 接口都能开，**视频一定无法播放**（X 等） | 视频由 AVFoundation 独立加载，不读代理字典也不经过可 hook 的 BSD socket → 必然直连失败，与代理服务端无关。开启「高级 → 视频代理转发（实验）」并**重新打开视频**，看 `[video] 改写视频资源` / `转发 ... HTTP 206` 日志；播放异常时关掉该开关即恢复原行为。见下方「dev.19」 |
 
 ### 日志怎么看
 
@@ -432,6 +433,29 @@ connect() 观测 0 · getaddrinfo() 0 · 会话 13 · 字典读取 521
 - **「深度连接观测」成为总止损开关**：关闭后会同时停掉请求看门狗、连接/DNS 观测、Ping 对照探测和启动 12 秒诊断，只保留代理字典注入本身。若遇到闪退，先关这个开关。
 
 若 dev.18 仍闪退，请提供设备崩溃堆栈（设置 → 隐私与安全性 → 分析与改进 → 分析数据，找对应 App 的 `.ips`；或用 Xcode Devices 窗口导出），并说明闪退时机（启动时 / 打开面板时 / 滑动列表时 / 后台静置时）。仅凭运行日志无法定位 `EXC_BAD_ACCESS` 类崩溃的调用栈。
+
+### dev.19：视频一定无法播放的根因与转发方案
+
+dev.18 真机反馈：**关闭「深度连接观测」后不再闪退**（确认闪退来自 dev.17 新增的观测层，dev.18 已修）；但**连接仍间歇性卡顿**，且**视频一定无法播放**。日志里 `观测=关`、Ping 基准 8–10 ms、字典注入正常、无崩溃 —— 说明代理链路本身健康，问题在覆盖不到流量。
+
+**为什么是「一定」而不是「有时」**：X 的视频由 `AVURLAsset` / `AVPlayer` 加载，它
+
+1. 不读取 `NSURLSessionConfiguration.connectionProxyDictionary`（那是 NSURLSession 专属），
+2. 内部连接走系统库（arm64e + dyld chained fixups / PAC），经典 fishhook 只能重绑 App 自身二进制的 lazy stub，覆盖不到 —— 这正是诊断报告里 `connect() 观测 0 / getaddrinfo 0` 的含义。
+
+于是列表 / 图片 / API 走 NSURLSession 能吃代理，视频流量则**始终直连**，与代理类型、节点、QUIC 开关、低级重定向都无关。YouTube 能用「低级重定向 + SOCKS5」救回来，是因为 Cronet 在 App 二进制内；X 没有这个条件。
+
+**dev.19 的解法**：新增「高级 → 视频代理转发（实验）」，把视频流量搬进 NSURLSession 栈。
+
+- Hook `AVURLAsset -initWithURL:options:` / `+URLAssetWithURL:options:`，把 `http(s)://` 重写为自定义 `ppphttp(s)://`。AVFoundation 不认识该 scheme，会把所有字节请求交给 `AVAssetResourceLoaderDelegate`（Apple 官方用于 FairPlay / 自定义加载的机制，不受 ATS 限制）。
+- 单例 delegate 用**本插件自己的 NSURLSession**（配置已注入代理字典）请求还原后的真实 URL，再把数据 / 元信息回填给 `AVAssetResourceLoadingRequest`。
+- 支持 `Range` 拖动、`206 Partial Content`、单次最大 1 MiB 分片（避免大视频一次性缓冲）、`didCancelLoadingRequest:` 取消、HLS playlist 内绝对 URL 改写（相对 URL 会自然解析到自定义 scheme）。
+- 全程 `@try/@catch`、`PPPLogThrottled` 限流日志 `[video]`：`改写视频资源` / `加载 ...` / `转发 ... HTTP 206` / `转发失败 ...`。
+- **默认关闭**：关闭时 `PPPAVRelayInstall()` 直接返回，不安装任何 AVFoundation hook，dylib 对媒体路径完全无副作用。运行时打开会幂等安装，仅对**之后新创建**的 AVURLAsset 生效，所以打开后要重新进入播放。
+
+已知边界：`AVPlayer` 若通过其它入口（如 `AVAssetResourceLoader` 自有 delegate、DRM/FairPlay、或 App 自研播放器）加载，转发可能不生效；此时日志里不会出现 `[video] 改写视频资源`，可按日志判断。出现播放异常时关掉开关即恢复系统原生加载。
+
+间歇性卡顿仍需请求耗时数据：dev.18 已重写看门狗，可尝试短暂打开「深度连接观测」复现，看 `[req] ... 耗时 + HTTP 状态/错误码`；若仍闪退立即关掉并提供 `.ips`。
 
 ---
 
