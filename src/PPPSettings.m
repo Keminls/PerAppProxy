@@ -95,6 +95,7 @@ static NSString * const kQUIC     = @"PPP.blockQUIC";
 static NSString * const kCalls    = @"PPP.proxyCalls";
 static NSString * const kVerbose  = @"PPP.verboseLogging";
 static NSString * const kObserve = @"PPP.observationEnabled";
+static NSString * const kProbeHost = @"PPP.probeHost";
 static NSString * const kProfiles = @"PPP.profiles";
 static NSString * const kActive   = @"PPP.activeIndex";
 
@@ -142,6 +143,10 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // Diagnostics are ON by default while we are chasing the X stall; the
     // panel has a switch to turn them off once the issue is understood.
     _observationEnabled = [_defaults objectForKey:[self keyFor:kObserve]] ? [_defaults boolForKey:[self keyFor:kObserve]] : YES;
+    // Default points at the app we are currently diagnosing. Change it in the
+    // panel to whichever host feels slow; the fixed baseline is www.google.com.
+    NSString *storedProbe = PPPStringValue([_defaults objectForKey:[self keyFor:kProbeHost]]);
+    _probeHost = storedProbe.length ? storedProbe : @"api.twitter.com";
     _activeIndex        = [_defaults objectForKey:[self keyFor:kActive]]  ? [_defaults integerForKey:[self keyFor:kActive]] : 0;
 
     NSArray *stored = [_defaults arrayForKey:[self keyFor:kProfiles]];
@@ -172,6 +177,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     [_defaults setBool:_proxyCalls        forKey:[self keyFor:kCalls]];
     [_defaults setBool:_verboseLogging    forKey:[self keyFor:kVerbose]];
     [_defaults setBool:_observationEnabled forKey:[self keyFor:kObserve]];
+    [_defaults setObject:(_probeHost ?: @"") forKey:[self keyFor:kProbeHost]];
     [_defaults setInteger:_activeIndex    forKey:[self keyFor:kActive]];
 
     NSMutableArray *raw = [NSMutableArray arrayWithCapacity:_profiles.count];
@@ -182,9 +188,10 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // NSUserDefaults writes asynchronously; synchronize makes the change visible
     // immediately to any code path that reads defaults on another thread.
     [_defaults synchronize];
-    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d obs=%d active=%ld profiles=%lu",
+    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d obs=%d active=%ld profiles=%lu probe=%@",
            _enabled, _socketHookEnabled, _blockQUIC, _verboseLogging,
-           _observationEnabled, (long)_activeIndex, (unsigned long)_profiles.count);
+           _observationEnabled, (long)_activeIndex, (unsigned long)_profiles.count,
+           _probeHost ?: @"");
     [self publish];
 }
 

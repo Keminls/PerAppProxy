@@ -110,15 +110,107 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 #pragma mark - Request-level watchdog (read-only diagnostics)
 
 /**
- * A request can stall for ~20s AFTER the TCP connection is established (for
- * example the proxy's CONNECT tunnel waiting on the remote host). connect()
- * cannot observe that. This hook only times requests, never alters them.
+ * Times NSURLSessionTask requests and records their OUTCOME. This is the only
+ * diagnostics channel that works for apps whose TCP stack bypasses our BSD
+ * connect() hook (X / CFNetwork / Network.framework): the proxy dictionary is
+ * injected correctly, but a request can still take ~20s if the proxy's
+ * upstream node for that host is slow.
  *
- * NSURLSessionTask is a class cluster: a concrete class may override -resume
- * without calling super, in which case this simply produces no log (never a
- * crash). All ObjC access is @try/@catch protected and the watchdog keeps a
- * weak reference so it cannot extend a task's lifetime.
+ * The watchdog never alters a request. All ObjC access is @try/@catch
+ * protected and it keeps a weak reference, so it cannot extend task lifetime
+ * or crash the host app. A shared token makes sure exactly one checkpoint
+ * writes the final result.
  */
+@interface PPPWatchdogToken : NSObject
+- (BOOL)claimFinish;
+@end
+
+@implementation PPPWatchdogToken {
+    BOOL _finished;
+}
+- (BOOL)claimFinish {
+    @synchronized(self) {
+        if (_finished) return NO;
+        _finished = YES;
+        return YES;
+    }
+}
+@end
+
+/** WebSocket / streaming tasks stay Running by design: never flag them slow. */
+static BOOL PPPRequestIsLongLived(NSURLRequest *request, NSString *host,
+                                  NSURLSessionTask *task) {
+    NSString *lower = [host lowercaseString];
+    if ([lower containsString:@"chat-ws"] || [lower containsString:@"api-stream"] ||
+        [lower containsString:@"stream"] || [lower containsString:@"push"] ||
+        [lower containsString:@"-ws."] || [lower hasPrefix:@"ws."]) return YES;
+
+    NSDictionary *headers = request.allHTTPHeaderFields;
+    for (NSString *key in headers) {
+        if ([(NSString *)key caseInsensitiveCompare:@"Upgrade"] == NSOrderedSame &&
+            [(NSString *)headers[key] caseInsensitiveCompare:@"websocket"] == NSOrderedSame) return YES;
+    }
+    Class webSocket = NSClassFromString(@"NSURLSessionWebSocketTask");
+    if (webSocket && [task isKindOfClass:webSocket]) return YES;
+    return NO;
+}
+
+static NSString *PPPURLErrorDescription(NSInteger code) {
+    switch (code) {
+        case -1001: return @"请求超时(NSURLErrorTimedOut)";
+        case -1003: return @"DNS/找不到主机(CannotFindHost)";
+        case -1004: return @"无法连接到主机(CannotConnectToHost)";
+        case -1005: return @"连接中断(NetworkConnectionLost)";
+        case -1009: return @"无网络连接(NotConnectedToInternet)";
+        case -1200: return @"SSL 握手失败(SecureConnectionFailed)";
+        case -1202: return @"服务器证书不可信";
+        default:    return [NSString stringWithFormat:@"NSError %ld", (long)code];
+    }
+}
+
+static void PPPFinishRequest(NSURLSessionTask *task, NSString *method, NSString *host,
+                             BOOL longLived, double seconds, PPPWatchdogToken *token,
+                             BOOL observationCap) {
+    if (![token claimFinish]) return;
+    @try {
+        NSError *error = task ? task.error : nil;
+        NSInteger status = 0;
+        id response = task ? task.response : nil;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            status = [(NSHTTPURLResponse *)response statusCode];
+        }
+        long long received = task ? (long long)task.countOfBytesReceived : 0;
+
+        BOOL success = NO;
+        NSString *detail = nil;
+        if (!task) {
+            success = YES;
+            detail = @"任务已释放（按完成计）";
+        } else if (observationCap) {
+            success = longLived;   // a live WebSocket is normal, not a failure
+            detail = @"90s 仍未结束，已停止追踪";
+        } else if (error) {
+            detail = [NSString stringWithFormat:@"%@ code=%ld",
+                      PPPURLErrorDescription(error.code), (long)error.code];
+        } else {
+            success = (status == 0 || (status >= 200 && status < 400));
+            detail = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+        }
+
+        NSString *bytes = received > 0
+            ? [NSString stringWithFormat:@" · %lld B", received] : @"";
+        NSString *label = success ? @"完成"
+            : (observationCap ? @"结束追踪" : @"失败");
+        PPPLogLevel level = success ? PPPLogLevelInfo
+            : (observationCap && longLived ? PPPLogLevelDebug : PPPLogLevelWarning);
+        PPPLogWrite(level, @"req", @"%@ %@ %@ · %.1fs · %@%@%@",
+                    label, method, host, seconds, detail, bytes,
+                    longLived ? @" [长连接]" : @"");
+        PPPLogRecordRequestFinished(host, method, success, seconds,
+                                    error ? error.code : 0, detail);
+    } @catch (NSException *exception) { (void)exception; }
+}
+
 @interface NSURLSessionTask (PPPRequestWatchdog)
 @end
 
@@ -134,26 +226,52 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
         if (!host.length) return;
         NSString *method = request.HTTPMethod ?: @"GET";
 
-        // Only one watchdog per host per 3s: the common path stays cheap.
+        // One tracked request per host+method per 3s keeps the hot path cheap.
         if (!PPPLogShouldSample([NSString stringWithFormat:@"req-%@-%@", method, host], 3.0)) {
             return;
         }
-        PPPLogWrite(PPPLogLevelDebug, @"req", @"发起 %@ %@", method, host);
+        BOOL longLived = PPPRequestIsLongLived(request, host, self);
+        PPPLogWrite(PPPLogLevelDebug, @"req", @"发起 %@ %@%@", method, host,
+                    longLived ? @" [长连接]" : @"");
+        PPPLogRecordRequestStarted(longLived);
 
+        double start = PPPMonotonicSeconds();
+        PPPWatchdogToken *token = [[PPPWatchdogToken alloc] init];
         __weak NSURLSessionTask *weakTask = self;
-        NSString *slowKey = [NSString stringWithFormat:@"slow-%@", host];
-        for (NSNumber *checkpoint in @[@5.0, @20.0]) {
+        dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
+
+        NSArray<NSNumber *> *checkpoints = @[@0.5, @1.0, @2.0, @3.0, @5.0, @8.0,
+                                             @12.0, @20.0, @30.0, @45.0, @60.0, @90.0];
+        for (NSNumber *checkpoint in checkpoints) {
             double delay = checkpoint.doubleValue;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+                           queue, ^{
                 @autoreleasepool {
                     @try {
                         NSURLSessionTask *task = weakTask;
-                        if (!task || task.state != NSURLSessionTaskStateRunning) return;
-                        if (!PPPLogShouldSample(slowKey, 10.0)) return;
-                        PPPLogWrite(PPPLogLevelWarning, @"req",
-                                    @"请求 %.0f 秒仍未完成: %@ %@ (state=Running；卡顿发生在连接建立之后)",
-                                    delay, method, host);
+                        double elapsed = PPPMonotonicSeconds() - start;
+                        if (!task || task.state != NSURLSessionTaskStateRunning) {
+                            PPPFinishRequest(task, method, host, longLived, elapsed, token, NO);
+                            return;
+                        }
+                        if (delay == 5.0 && !longLived) {
+                            PPPLogWrite(PPPLogLevelWarning, @"req",
+                                        @"请求 5 秒仍未完成: %@ %@ (state=Running；本层无法判断连接是否已建立，以完成/失败日志为准)",
+                                        method, host);
+                        } else if (delay == 20.0) {
+                            if (longLived) {
+                                PPPLogWrite(PPPLogLevelDebug, @"req",
+                                            @"长连接保持中（正常，非卡顿）: %@ %@ · %.0fs",
+                                            method, host, elapsed);
+                            } else {
+                                PPPLogWrite(PPPLogLevelWarning, @"req",
+                                            @"请求 20 秒仍未完成: %@ %@ (state=Running；请对照代理服务器端该域名的分流日志)",
+                                            method, host);
+                            }
+                        }
+                        if (delay >= 90.0) {
+                            PPPFinishRequest(task, method, host, longLived, elapsed, token, YES);
+                        }
                     } @catch (NSException *exception) { (void)exception; }
                 }
             });

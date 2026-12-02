@@ -152,6 +152,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 @property (nonatomic, strong) UITextField *portField;
 @property (nonatomic, strong) UITextField *userField;
 @property (nonatomic, strong) UITextField *passField;
+@property (nonatomic, strong) UITextField *probeField;
 @property (nonatomic, strong) UISwitch *masterSwitch;
 @property (nonatomic, strong) UISwitch *socketSwitch;
 @property (nonatomic, strong) UISwitch *quicSwitch;
@@ -210,6 +211,8 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     p.port = [self.portField.text integerValue];
     p.username = self.userField.text ?: @"";
     p.password = self.passField.text ?: @"";
+    // The diagnostics cell may not exist yet on the very first layout pass.
+    if (self.probeField) [PPPSettings shared].probeHost = self.probeField.text ?: @"";
 }
 
 - (void)updateSaveButton {
@@ -235,11 +238,12 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     }
     [self.tableView reloadData];
 
+    NSString *probeHost = [settings.probeHost copy] ?: @"www.google.com";
     for (NSInteger index = 0; index < count; index++) {
         PPPProxyProfile *profile = settings.profiles[index];
         if (![profile isValid]) continue;
         __weak typeof(self) weakSelf = self;
-        PPPMeasureProxyLatency(profile, ^(NSInteger milliseconds, BOOL reachable, NSString *detail) {
+        PPPMeasureProxyLatency(profile, probeHost, ^(NSInteger milliseconds, BOOL reachable, NSString *detail) {
             __strong typeof(weakSelf) self = weakSelf;
             if (!self || generation != self.pingGeneration) return;
             if (index >= (NSInteger)self.statusLines.count) return;
@@ -372,12 +376,17 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
                 [self addTextFieldToCell:cell placeholder:@"服务器" text:active.host
                             keyboardType:UIKeyboardTypeURL secure:NO
                                   assign:^(UITextField *f) { weakSelf.serverField = f; }];
-            } else {
+            } else if (indexPath.row == 1) {
                 NSString *portText = active.port > 0
                     ? [NSString stringWithFormat:@"%ld", (long)active.port] : @"";
                 [self addTextFieldToCell:cell placeholder:@"端口" text:portText
                             keyboardType:UIKeyboardTypeNumberPad secure:NO
                                   assign:^(UITextField *f) { weakSelf.portField = f; }];
+            } else {
+                [self addTextFieldToCell:cell placeholder:@"Ping 对照域名（默认 api.twitter.com）"
+                                    text:settings.probeHost
+                            keyboardType:UIKeyboardTypeURL secure:NO
+                                  assign:^(UITextField *f) { weakSelf.probeField = f; }];
             }
             break;
         }
@@ -437,7 +446,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
                                                  action:@selector(verboseChanged:)];
             } else if (indexPath.row == 1) {
                 cell.textLabel.text = @"深度连接观测";
-                cell.detailTextLabel.text = @"连接 / DNS / 慢请求看门狗 · 排查完可关闭";
+                cell.detailTextLabel.text = @"请求最终结果 / 连接 / DNS · 排查完可关闭";
                 self.observationSwitch = [self switchInCell:cell on:settings.observationEnabled
                                                      action:@selector(observationChanged:)];
             } else if (indexPath.row == 2) {
@@ -469,7 +478,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     switch ((PPPSection)section) {
         case PPPSectionMaster:      return 1;
         case PPPSectionType:        return 3;
-        case PPPSectionConnection:  return 2;
+        case PPPSectionConnection:  return 3;
         case PPPSectionAuth:        return 2;
         case PPPSectionStored:      return (NSInteger)[PPPSettings shared].profiles.count + 2;
         case PPPSectionAdvanced:    return 2;
@@ -508,11 +517,13 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
     switch ((PPPSection)section) {
         case PPPSectionMaster:
             return @"代理设置仅对当前应用生效，双指长按可随时重新打开此面板。";
+        case PPPSectionConnection:
+            return @"Ping 会同时 CONNECT 两个目标：固定基准 www.google.com + 上方「对照域名」。基准 10ms 而对照域名几秒甚至超时 → 代理服务端对该域名的分流/出口节点慢，不是插件注入问题。把对照域名改成当前 App 卡住的接口域名（如 api.twitter.com / video.twimg.com）再点保存，即可定位。";
         case PPPSectionAdvanced:
             return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
-                    @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录每条 TCP 连接是经代理还是直连、DNS 解析耗时与 IP 列表、以及 5 秒 / 20 秒仍未完成的请求；排查完成后可关闭以省掉开销。点「连接统计」可复制完整诊断报告。",
+                    @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录每个请求的最终耗时 / HTTP 状态 / 错误码、TCP 连接是否经代理、DNS 耗时，并识别 WebSocket 长连接（不再误报 5s/20s 卡顿）；排查完成后可关闭以省掉开销。\n点「连接统计」复制完整报告，内含「请求耗时」与「BSD socket 层覆盖率」结论：若 connect() 观测为 0，说明本 App 的网络栈绕过了低级重定向，代理仅由 NSURLSession 代理字典提供。",
                     PPPFullVersionString()];
         default:
             return nil;

@@ -771,7 +771,80 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
 
 #pragma mark - Latency probe (full proxy handshake, not just TCP connect)
 
-void PPPMeasureProxyLatency(PPPProxyProfile *profile,
+static NSString *PPPTrimmedHost(NSString *host, NSString *fallback) {
+    NSString *trimmed = [host stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return trimmed.length ? trimmed : fallback;
+}
+
+/** One complete probe against a single CONNECT target. Never touches the cache. */
+static NSString * _Nullable PPPProbeOnce(PPPProxyProfile *p, NSString *targetHost,
+                                         NSInteger *outMs) {
+    *outMs = -1;
+    double start = PPPMonotonicSeconds();
+    double deadline = start + kProbeTimeout;
+    NSString *failure = nil;
+
+    NSString *proxyHost = PPPTrimmedHost(p.host, @"");
+    struct sockaddr_storage proxy;
+    socklen_t proxyLen = 0;
+    if (!ppp_orig_connect) {
+        failure = @"connect hook 未就绪";
+    } else if (!ppp_resolve_host(proxyHost, p.port, &proxy, &proxyLen)) {
+        failure = @"无法解析代理地址";
+    } else {
+        struct sockaddr_in target;
+        memset(&target, 0, sizeof(target));
+        target.sin_family = AF_INET;
+        target.sin_port = htons(443);
+        target.sin_addr.s_addr = 0;
+
+        int fd = socket(((const struct sockaddr *)&proxy)->sa_family, SOCK_STREAM, 0);
+        if (fd < 0) {
+            failure = @"无法创建 socket";
+        } else {
+            int flags = fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+            int saved = ppp_bypass;
+            ppp_bypass = 1;
+            int rc = ppp_orig_connect(fd, (const struct sockaddr *)&proxy, proxyLen);
+            ppp_bypass = saved;
+
+            if (rc != 0 && errno != EINPROGRESS) {
+                failure = [NSString stringWithFormat:@"连接代理失败 errno=%d", errno];
+            } else {
+                if (rc != 0) {
+                    if (ppp_wait_fd(fd, POLLOUT, deadline) != 0) {
+                        failure = @"连接代理超时";
+                    } else {
+                        int soError = 0;
+                        socklen_t elen = sizeof(soError);
+                        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &elen) != 0 ||
+                            soError != 0) {
+                            failure = [NSString stringWithFormat:@"代理 TCP 错误 %d", soError];
+                        }
+                    }
+                }
+                if (!failure) {
+                    NSString *handshakeError = nil;
+                    PPPRuntimeConfig *cfg = [PPPRuntimeConfig testConfigWithProfile:p];
+                    if (ppp_handshake(fd, (const struct sockaddr *)&target,
+                                      targetHost, cfg, deadline, &handshakeError) == 0) {
+                        NSInteger ms = (NSInteger)((PPPMonotonicSeconds() - start) * 1000.0);
+                        *outMs = ms < 1 ? 1 : ms;
+                    } else {
+                        failure = handshakeError ?: @"代理握手失败";
+                    }
+                }
+            }
+            close(fd);
+        }
+    }
+    return failure;   // nil = success
+}
+
+void PPPMeasureProxyLatency(PPPProxyProfile *profile, NSString *probeHost,
                             void (^completion)(NSInteger, BOOL, NSString * _Nullable)) {
     if (!completion) return;
     if (![profile isValid]) {
@@ -780,90 +853,45 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile,
     }
     // Never let the probe touch the mutable profile owned by the main thread.
     PPPProxyProfile *p = [PPPProxyProfile profileWithDictionary:[profile dictionaryValue]];
+    NSString *baseline = kProbeHostname;   // fixed: www.google.com
+    NSString *compare  = PPPTrimmedHost(probeHost, baseline);
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
-            double start = PPPMonotonicSeconds();
-            double deadline = start + kProbeTimeout;
-            NSString *failure = nil;
-            NSInteger resultMs = -1;
-            NSString *detail = nil;
+            NSInteger baseMs = -1;
+            NSString *baseFail = PPPProbeOnce(p, baseline, &baseMs);
 
-            NSString *host = [p.host stringByTrimmingCharactersInSet:
-                              [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            struct sockaddr_storage proxy;
-            socklen_t proxyLen = 0;
-            if (!ppp_orig_connect) {
-                failure = @"connect hook 未就绪";
-            } else if (!ppp_resolve_host(host, p.port, &proxy, &proxyLen)) {
-                failure = @"无法解析代理地址";
-            } else {
-                struct sockaddr_in target;
-                memset(&target, 0, sizeof(target));
-                target.sin_family = AF_INET;
-                target.sin_port = htons(443);
-                target.sin_addr.s_addr = 0;
+            BOOL same = ([compare caseInsensitiveCompare:baseline] == NSOrderedSame);
+            NSInteger cmpMs = baseMs;
+            NSString *cmpFail = baseFail;
+            if (!same) cmpFail = PPPProbeOnce(p, compare, &cmpMs);
 
-                int fd = socket(((const struct sockaddr *)&proxy)->sa_family, SOCK_STREAM, 0);
-                if (fd < 0) {
-                    failure = @"无法创建 socket";
-                } else {
-                    int flags = fcntl(fd, F_GETFL, 0);
-                    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            NSString *address = [NSString stringWithFormat:@"%@:%ld",
+                                 PPPTrimmedHost(p.host, @"?"), (long)p.port];
+            NSString *baseText = baseFail
+                ? [NSString stringWithFormat:@"失败: %@", baseFail]
+                : [NSString stringWithFormat:@"%ld ms", (long)baseMs];
+            NSString *cmpText = cmpFail
+                ? [NSString stringWithFormat:@"失败: %@", cmpFail]
+                : [NSString stringWithFormat:@"%ld ms", (long)cmpMs];
 
-                    int saved = ppp_bypass;
-                    ppp_bypass = 1;
-                    int rc = ppp_orig_connect(fd, (const struct sockaddr *)&proxy, proxyLen);
-                    ppp_bypass = saved;
-
-                    if (rc != 0 && errno != EINPROGRESS) {
-                        failure = [NSString stringWithFormat:@"连接代理失败 errno=%d", errno];
-                    } else {
-                        if (rc != 0) {
-                            if (ppp_wait_fd(fd, POLLOUT, deadline) != 0) {
-                                failure = @"连接代理超时";
-                            } else {
-                                int soError = 0;
-                                socklen_t elen = sizeof(soError);
-                                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &elen) != 0 ||
-                                    soError != 0) {
-                                    failure = [NSString stringWithFormat:@"代理 TCP 错误 %d", soError];
-                                }
-                            }
-                        }
-                        if (!failure) {
-                            NSString *handshakeError = nil;
-                            PPPRuntimeConfig *cfg = [PPPRuntimeConfig testConfigWithProfile:p];
-                            if (ppp_handshake(fd, (const struct sockaddr *)&target,
-                                              kProbeHostname, cfg, deadline, &handshakeError) == 0) {
-                                resultMs = (NSInteger)((PPPMonotonicSeconds() - start) * 1000.0);
-                                if (resultMs < 1) resultMs = 1;
-                                detail = @"完整代理握手成功";
-                            } else {
-                                failure = handshakeError ?: @"代理握手失败";
-                            }
-                        }
-                    }
-                    close(fd);
-                }
+            PPPLogWrite(baseFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
+                        @"[基准] %@ %@ → %@ %@", p.typeName, address, baseline, baseText);
+            if (!same) {
+                PPPLogWrite(cmpFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
+                            @"[对照] %@ %@ → %@ %@", p.typeName, address, compare, cmpText);
+                PPPLogWrite(PPPLogLevelInfo, @"ping",
+                            @"对比: 基准 %@ / 对照 %@ —— 差异大说明代理服务端对 %@ 的分流/出口慢，而非插件注入问题",
+                            baseText, cmpText, compare);
             }
 
-            if (failure) {
-                PPPLogWrite(PPPLogLevelWarning, @"ping", @"%@ %@:%ld → %@",
-                            p.typeName, host, (long)p.port, failure);
-                detail = failure;
-                resultMs = -1;
-            } else {
-                PPPLogWrite(PPPLogLevelInfo, @"ping", @"%@ %@:%ld → %ld ms",
-                            p.typeName, host, (long)p.port, (long)resultMs);
-            }
-
-            NSInteger ms = resultMs;
-            BOOL reachable = (failure == nil);
-            NSString *info = detail;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(ms, reachable, info);
-            });
+            BOOL reachable = (cmpFail == nil);
+            NSString *detail = same
+                ? [NSString stringWithFormat:@"%@ %@", baseline, cmpText]
+                : [NSString stringWithFormat:@"基准 %@ %@ / 对照 %@ %@",
+                   baseline, baseText, compare, cmpText];
+            NSInteger ms = cmpMs;
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(ms, reachable, detail); });
         }
     });
 }

@@ -33,10 +33,16 @@ FOUNDATION_EXPORT void PPPSocketHookInvalidateCache(void);
 
 /**
  * Measures a *complete* proxy round trip (DNS + TCP connect + SOCKS5/HTTP
- * CONNECT handshake to a test hostname), matching Telegram's Ping semantics.
- * milliseconds < 0 means failure; detail carries a human-readable reason.
+ * CONNECT handshake), matching Telegram's Ping semantics.
+ *
+ * Two targets are probed: a fixed baseline (www.google.com) and `probeHost`
+ * (set it to the host that feels slow, e.g. api.twitter.com). If the baseline
+ * is 10 ms but the comparison target takes seconds, the delay is on the proxy
+ * server's routing/upstream for that host, not in this dylib.
+ * milliseconds < 0 means failure; detail carries both results.
  */
 FOUNDATION_EXPORT void PPPMeasureProxyLatency(PPPProxyProfile *profile,
+                                              NSString *probeHost,
                                               void (^completion)(NSInteger milliseconds,
                                                                  BOOL reachable,
                                                                  NSString * _Nullable detail));

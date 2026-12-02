@@ -58,6 +58,24 @@ FOUNDATION_EXPORT void PPPLogRecordDNS(int rc, NSUInteger addressCount,
 FOUNDATION_EXPORT void PPPLogRecordSessionCreated(void);
 FOUNDATION_EXPORT void PPPLogRecordProxyDictionaryRead(void);
 
+#pragma mark - Request outcome accounting (NSURLSessionTask level)
+
+/**
+ * A request was started and is being tracked by the watchdog. longLived marks
+ * WebSocket / streaming tasks which legitimately stay Running forever.
+ */
+FOUNDATION_EXPORT void PPPLogRecordRequestStarted(BOOL longLived);
+
+/** A tracked request reached a terminal state (or the 90s observation cap). */
+FOUNDATION_EXPORT void PPPLogRecordRequestFinished(NSString *host, NSString *method,
+                                                   BOOL success, double seconds,
+                                                   NSInteger errorCode,
+                                                   NSString * _Nullable detail);
+
+/** 0 means the app's TCP connections never reached our connect() hook. */
+FOUNDATION_EXPORT NSUInteger PPPLogObservedConnectCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogDNSQueryCount(void);
+
 #pragma mark - Connection accounting
 
 FOUNDATION_EXPORT void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,

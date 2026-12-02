@@ -66,13 +66,25 @@ typedef struct {
     double     dnsMaxMs;
     NSUInteger sessionsCreated;
     NSUInteger dictReads;
+
+    /* NSURLSessionTask watchdog outcomes. */
+    NSUInteger requestsTracked;
+    NSUInteger requestsLongLived;
+    NSUInteger requestsFinished;
+    NSUInteger requestsSucceeded;
+    NSUInteger requestsFailed;
+    NSUInteger requestsOver20s;
+    double     requestTotalSeconds;
+    double     requestMaxSeconds;
 } PPPStats;
 
 static PPPStats g_stats;
 static NSMutableArray<NSString *> *g_recentFailures = nil;
 static NSMutableArray<NSString *> *g_recentObservations = nil;
+static NSMutableArray<NSString *> *g_recentRequests = nil;
 
 static const NSUInteger kMaxObservations = 14;
+static const NSUInteger kMaxRecentRequests = 12;
 
 static NSString *PPPLevelName(PPPLogLevel level) {
     switch (level) {
@@ -91,7 +103,10 @@ static void PPPEnsureStateLocked(void) {
         g_throttle = [[NSMutableDictionary alloc] init];
         g_recentFailures = [[NSMutableArray alloc] init];
         g_recentObservations = [[NSMutableArray alloc] init];
+        g_recentRequests = [[NSMutableArray alloc] init];
     }
+    // Older buffers may predate the request-outcome array (defensive).
+    if (!g_recentRequests) g_recentRequests = [[NSMutableArray alloc] init];
 }
 
 #pragma mark - Configuration
@@ -262,6 +277,53 @@ void PPPLogRecordProxyDictionaryRead(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+#pragma mark - Request outcome accounting
+
+void PPPLogRecordRequestStarted(BOOL longLived) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.requestsTracked++;
+    if (longLived) g_stats.requestsLongLived++;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void PPPLogRecordRequestFinished(NSString *host, NSString *method, BOOL success,
+                                 double seconds, NSInteger errorCode, NSString *detail) {
+    NSString *entry = [NSString stringWithFormat:
+        @"%@ %@ %@ · %.1fs · %@%@",
+        PPPTimestamp(), method ?: @"GET", host ?: @"?", seconds,
+        success ? @"成功" : @"失败",
+        detail.length ? [NSString stringWithFormat:@" (%@)", detail] : @""];
+    (void)errorCode;
+
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.requestsFinished++;
+    if (success) g_stats.requestsSucceeded++; else g_stats.requestsFailed++;
+    if (seconds >= 20.0) g_stats.requestsOver20s++;
+    g_stats.requestTotalSeconds += seconds;
+    if (seconds > g_stats.requestMaxSeconds) g_stats.requestMaxSeconds = seconds;
+    [g_recentRequests insertObject:entry atIndex:0];
+    if (g_recentRequests.count > kMaxRecentRequests) [g_recentRequests removeLastObject];
+    pthread_mutex_unlock(&g_lock);
+}
+
+NSUInteger PPPLogObservedConnectCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.observed;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogDNSQueryCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.dnsQueries;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
 #pragma mark - Connection accounting
 
 void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,
@@ -299,6 +361,7 @@ void PPPLogResetStats(void) {
     memset(&g_stats, 0, sizeof(g_stats));
     [g_recentFailures removeAllObjects];
     [g_recentObservations removeAllObjects];
+    [g_recentRequests removeAllObjects];
     g_suppressed = 0;
     [g_throttle removeAllObjects];
     pthread_mutex_unlock(&g_lock);
@@ -314,15 +377,21 @@ NSString *PPPLogDiagnosticsSummary(void) {
 
     double avg = s.timed ? (s.totalMs / (double)s.timed) : 0;
     double dnsAvg = s.dnsQueries ? (s.dnsTotalMs / (double)s.dnsQueries) : 0;
+    double reqAvg = s.requestsFinished
+        ? (s.requestTotalSeconds / (double)s.requestsFinished) : 0;
     return [NSString stringWithFormat:
             @"代理握手 %lu (成功 %lu / 失败 %lu, 均 %.0fms) · UDP阻断 %lu\n"
-            @"观测连接 %lu (经代理 %lu / 直连 %lu / 失败 %lu) · DNS %lu 次 (失败 %lu, 均 %.0fms) · 会话 %lu · 抑制 %lu",
+            @"观测连接 %lu (经代理 %lu / 直连 %lu / 失败 %lu) · DNS %lu 次 · 会话 %lu · 抑制 %lu\n"
+            @"请求 %lu (成功 %lu / 失败 %lu / >20s %lu, 均 %.1fs, 最慢 %.1fs)",
             (unsigned long)s.total, (unsigned long)s.success, (unsigned long)s.failure, avg,
             (unsigned long)s.quicBlocked,
             (unsigned long)s.observed, (unsigned long)s.observedViaProxy,
             (unsigned long)s.observedDirect, (unsigned long)s.observedFailed,
-            (unsigned long)s.dnsQueries, (unsigned long)s.dnsFailures, dnsAvg,
-            (unsigned long)s.sessionsCreated, (unsigned long)suppressed];
+            (unsigned long)s.dnsQueries,
+            (unsigned long)s.sessionsCreated, (unsigned long)suppressed,
+            (unsigned long)s.requestsTracked, (unsigned long)s.requestsSucceeded,
+            (unsigned long)s.requestsFailed, (unsigned long)s.requestsOver20s,
+            reqAvg, s.requestMaxSeconds];
 }
 
 NSString *PPPLogDiagnosticsReport(void) {
@@ -332,6 +401,7 @@ NSString *PPPLogDiagnosticsReport(void) {
     NSUInteger suppressed = g_suppressed;
     NSArray *failures = [g_recentFailures copy];
     NSArray *observations = [g_recentObservations copy];
+    NSArray *requests = [g_recentRequests copy];
     NSUInteger buffered = g_lines.count;
     pthread_mutex_unlock(&g_lock);
 
@@ -360,9 +430,39 @@ NSString *PPPLogDiagnosticsReport(void) {
     [report appendFormat:@"日志缓冲    %lu 条，抑制 %lu 条\n",
      (unsigned long)buffered, (unsigned long)suppressed];
 
+    double reqAvg = s.requestsFinished
+        ? (s.requestTotalSeconds / (double)s.requestsFinished) : 0;
+    [report appendString:@"\n── 请求耗时（NSURLSessionTask 级，含最终结果）──\n"];
+    [report appendFormat:@"追踪请求    %lu（其中长连接/WebSocket %lu）\n",
+     (unsigned long)s.requestsTracked, (unsigned long)s.requestsLongLived];
+    [report appendFormat:@"已完成      %lu · 成功 %lu · 失败 %lu · 超过20秒 %lu\n",
+     (unsigned long)s.requestsFinished, (unsigned long)s.requestsSucceeded,
+     (unsigned long)s.requestsFailed, (unsigned long)s.requestsOver20s];
+    [report appendFormat:@"耗时        平均 %.1f s / 最慢 %.1f s\n",
+     reqAvg, s.requestMaxSeconds];
+    [report appendString:@"最近请求结果：\n"];
+    if (requests.count == 0) {
+        [report appendString:@"  （无 —— 若为空，说明 -resume 未命中或观测开关已关闭）\n"];
+    } else {
+        for (NSString *line in requests) [report appendFormat:@"  %@\n", line];
+    }
+
+    [report appendString:@"\n── BSD socket 层覆盖率（重要）──\n"];
+    [report appendFormat:@"connect() 观测 %lu 次 · getaddrinfo() %lu 次\n",
+     (unsigned long)s.observed, (unsigned long)s.dnsQueries];
+    if (s.observed == 0) {
+        [report appendString:@"  ⚠ 未捕获到任何 TCP connect()：该 App 的网络连接未经过我们可重绑的 BSD socket 符号。\n"
+         "    iOS 16 起系统库（CFNetwork / Network.framework）普遍使用 dyld chained fixups，\n"
+         "    经典 fishhook 只覆盖 App 自身二进制的 lazy stub，无法拦截系统库内部的连接。\n"
+         "    → 「低级 Socket 重定向」与「阻断 QUIC」对该 App 基本不生效；\n"
+         "      代理只能由 NSURLSession 代理字典提供，卡顿需从代理服务端/请求耗时排查。\n"];
+    } else if (s.observedViaProxy == 0) {
+        [report appendString:@"  ⚠ 观测到的连接全部为「直连/绕过代理」：代理字典未作用到这些连接。\n"];
+    }
+
     [report appendString:@"\n最近连接 / DNS（按目标采样）：\n"];
     if (observations.count == 0) {
-        [report appendString:@"  （无 —— 若为空请检查代理总开关是否开启）\n"];
+        [report appendString:@"  （无 —— 该 App 可能完全绕过了 BSD connect()/getaddrinfo()，见上方覆盖率结论）\n"];
     } else {
         for (NSString *line in observations) [report appendFormat:@"  %@\n", line];
     }

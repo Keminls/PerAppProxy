@@ -41,6 +41,9 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
 @property (nonatomic, assign) BOOL proxyCalls;         // reserved: proxy for call/streaming subsystems
 @property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
 @property (nonatomic, assign) BOOL observationEnabled; // passive connect/DNS/request watchdog (toggle off after debugging)
+/** Second CONNECT target for the latency probe. Baseline is fixed to www.google.com.
+ *  Set it to the host that feels slow (e.g. api.twitter.com) to compare. */
+@property (nonatomic, copy)   NSString *probeHost;
 @property (nonatomic, strong) NSMutableArray<PPPProxyProfile *> *profiles;
 @property (nonatomic, assign) NSInteger activeIndex;
 

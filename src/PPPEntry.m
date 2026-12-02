@@ -7,6 +7,7 @@
 #import "PPPVersion.h"
 
 #import <UIKit/UIKit.h>
+#import <dispatch/dispatch.h>
 
 /**
  * dylib constructor.
@@ -54,6 +55,23 @@ static void PPPInitialize(void) {
                                 [[UIDevice currentDevice] systemVersion]);
                 } @catch (NSException *exception) {
                     NSLog(@"[PerAppProxy][E] gesture init exception: %@", exception);
+                }
+            });
+
+            // Coverage check: a 0 count is the decisive clue for apps whose
+            // proxy dictionary works but low-level redirection does nothing.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+                @autoreleasepool {
+                    @try {
+                        PPPRuntimeConfig *now = [PPPRuntimeConfig current];
+                        if (!now.enabled || !now.observationEnabled) return;
+                        if (PPPLogObservedConnectCount() == 0) {
+                            PPPLogWrite(PPPLogLevelWarning, @"diag",
+                                        @"启动 12 秒内未捕获到任何 BSD connect()（DNS %lu 次）：本 App 很可能走 CFNetwork / Network.framework，系统库连接符号未被 fishhook 覆盖。→「低级 Socket 重定向」与「阻断 QUIC」对它基本不生效，代理仅由 NSURLSession 代理字典提供；请对照 Ping 双探针与请求最终耗时日志排查代理服务端。（若这段时间 App 未发起网络请求可忽略）",
+                                        (unsigned long)PPPLogDNSQueryCount());
+                        }
+                    } @catch (NSException *exception) { (void)exception; }
                 }
             });
         } @catch (NSException *exception) {
