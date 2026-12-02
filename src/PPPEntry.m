@@ -20,28 +20,41 @@
 __attribute__((constructor))
 static void PPPInitialize(void) {
     @autoreleasepool {
-        NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-        if (!bundleID.length) return; // app extension / non-UI process
+        // An uncaught ObjC exception before main() aborts the host app with no
+        // useful trace. Swallow it and log instead: a partially-initialised
+        // tweak must never be the reason an app "crashes on launch".
+        @try {
+            NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+            if (!bundleID.length) return; // app extension / non-UI process
 
-        // First log line carries the exact build. Keep the C string referenced
-        // so `strings PerAppProxy.dylib | grep PerAppProxy/` shows the version.
-        PPPLogWrite(PPPLogLevelInfo, @"init", @"%s starting in %@", PPPVersionCString(), bundleID);
+            // First log line carries the exact build. Keep the C string
+            // referenced so `strings | grep PerAppProxy/` shows the version.
+            PPPLogWrite(PPPLogLevelInfo, @"init", @"%s starting in %@",
+                        PPPVersionCString(), bundleID);
 
-        [[PPPSettings shared] reload];   // also publishes the runtime snapshot
-        [PPPProxyEngine install];
-        [PPPSocketHook install];
+            [[PPPSettings shared] reload];   // also publishes the runtime snapshot
+            [PPPProxyEngine install];
+            [PPPSocketHook install];
 
-        PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
-        PPPLogWrite(PPPLogLevelInfo, @"init",
-                    @"PerAppProxy %@ ready | enabled=%d socket=%d quic=%d type=%@ %@:%ld",
-                    PPPFullVersionString(), cfg.enabled, cfg.socketHookEnabled, cfg.blockQUIC,
-                    PPPNameForProxyType(cfg.proxyType), cfg.host, (long)cfg.port);
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [PPPGestureTrigger install];
+            PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
             PPPLogWrite(PPPLogLevelInfo, @"init",
-                        @"gesture installed | iOS %@ | 双指长按打开设置面板",
-                        [[UIDevice currentDevice] systemVersion]);
-        });
+                        @"PerAppProxy %@ ready | enabled=%d socket=%d quic=%d type=%@ %@:%ld",
+                        PPPFullVersionString(), cfg.enabled, cfg.socketHookEnabled, cfg.blockQUIC,
+                        PPPNameForProxyType(cfg.proxyType), cfg.host, (long)cfg.port);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    [PPPGestureTrigger install];
+                    PPPLogWrite(PPPLogLevelInfo, @"init",
+                                @"gesture installed | iOS %@ | 双指长按打开设置面板",
+                                [[UIDevice currentDevice] systemVersion]);
+                } @catch (NSException *exception) {
+                    NSLog(@"[PerAppProxy][E] gesture init exception: %@", exception);
+                }
+            });
+        } @catch (NSException *exception) {
+            NSLog(@"[PerAppProxy][E] init exception (tweak disabled for this launch): %@",
+                  exception);
+        }
     }
 }

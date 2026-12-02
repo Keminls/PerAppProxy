@@ -33,15 +33,15 @@ CFLAGS := \
 	-Wl,-install_name,@rpath/PerAppProxy.dylib \
 	-Wl,-undefined,dynamic_lookup
 
-.PHONY: all package verify clean FORCE
+.PHONY: all package verify clean
 
 all: $(OUTPUT)
 
-# Always regenerate so a changed VERSION/BUILD_ID is never stale.
-FORCE:
-
 # Generated header avoids fragile shell quoting of -D"STRING" macros.
-$(BUILDINFO): FORCE
+# No FORCE dependency: CI regenerates it once on a clean checkout, and a
+# later `make verify` must NOT rewrite it with default values and rebuild
+# the stable-name dylib with the wrong embedded version.
+$(BUILDINFO):
 	@mkdir -p build
 	@printf '#define PPP_BUILD_VERSION @"%s"\n#define PPP_BUILD_ID @"%s"\n#define PPP_BUILD_VERSION_C "%s"\n#define PPP_BUILD_ID_C "%s"\n' \
 		"$(VERSION)" "$(BUILD_ID)" "$(VERSION)" "$(BUILD_ID)" > $@
@@ -69,7 +69,11 @@ package: all
 	@echo "==> build/PerAppProxy.zip / build/PerAppProxy-$(VERSION).zip"
 	@echo "==> build/VERSION.txt  ($(VERSION)+$(BUILD_ID))"
 
-verify: all
+# Verify only inspects the artifact produced by `make package`; it must not
+# rebuild, otherwise the stable-name dylib gets a different embedded version
+# than the versioned copy.
+verify:
+	@test -f "$(OUTPUT)" || { echo "ERROR: $(OUTPUT) missing — run 'make package' first"; exit 1; }
 	@file "$(OUTPUT)"
 	@xcrun --sdk iphoneos otool -L "$(OUTPUT)" || true
 	@echo "==> embedded version string:"

@@ -166,6 +166,8 @@ git tag v0.1.0 && git push origin v0.1.0
 | `build/VERSION.txt` | 纯文本 `版本+提交号` |
 | `build/Proxied.ipa` | 仅当手动填了 `ipa_url` 时生成的注入成品 |
 
+> **两个 dylib 有什么区别？** 内容完全相同，只是文件名不同：`PerAppProxy.dylib` 是稳定名（每次构建都叫这个，导入用它），`PerAppProxy-<版本>.dylib` 是带版本号的归档副本（用于区分构建、回滚对比）。zip 同理，`PerAppProxy.zip` 里装的是稳定名 + `VERSION.txt`。
+
 **版本号规则**：tag 构建用 tag 名去掉 `v`（如 `v0.2.0` → `0.2.0`），普通 push 用 `0.2.0-dev.<run_number>`；`BUILD_ID` 为短 commit sha。版本通过 `build/PPPBuildInfo.h` 编译进 dylib，可用以下命令核对，面板底部也会显示：
 
 ```bash
