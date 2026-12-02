@@ -60,7 +60,10 @@ static void PPPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 - (NSDictionary *)ppp_connectionProxyDictionary {
     NSDictionary *ours = [PPPRuntimeConfig current].proxyDictionary;
     if (ours) {
-        PPPLogTrace(@"connectionProxyDictionary getter -> injected %@", ours);
+        // Verbose mode used to NSLog the entire dictionary on every getter
+        // call (300+ multi-line entries in 25s). Throttle to one line / 10s.
+        PPPLogThrottled(@"getter-injected", 10.0, PPPLogLevelTrace, @"session",
+                        @"connectionProxyDictionary getter -> injected %@", ours);
         return ours;
     }
     return [self ppp_connectionProxyDictionary]; // swizzled -> original

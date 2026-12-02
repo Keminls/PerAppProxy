@@ -147,6 +147,17 @@ static PPPRuntimeConfig *g_config = nil;
                 fresh.enabled, fresh.socketHookEnabled, fresh.blockQUIC,
                 PPPNameForProxyType(fresh.proxyType), fresh.host,
                 (long)fresh.port, fresh.proxyValid);
+    PPPLogWrite(PPPLogLevelInfo, @"cfg",
+                @"能力: TCP代理=%@ QUIC阻断=%@ DNS=%@",
+                (fresh.enabled && fresh.socketHookEnabled) ? @"开" : @"关",
+                (fresh.enabled && fresh.blockQUIC) ? @"开" : @"关",
+                (fresh.enabled && fresh.socketHookEnabled)
+                    ? @"代理远端(域名还原)" : @"本机(CFNetwork)");
+    if (fresh.enabled && fresh.proxyType == PPPProxyTypeSOCKS5 &&
+        !fresh.socketHookEnabled) {
+        PPPLogWrite(PPPLogLevelWarning, @"cfg",
+                    @"SOCKS5 未启用低级重定向：连接由 CFNetwork 的 SOCKSEnable 处理，DNS 在本机解析（不以 ATYP=DOMAIN 交给代理远端），Cronet/QUIC 请求也不受代理字典约束。若页面或视频打不开，请开启「低级 Socket 重定向」或改用 HTTP 代理类型。");
+    }
 }
 
 @end

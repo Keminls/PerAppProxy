@@ -417,11 +417,12 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionAdvanced: {
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"低级 Socket 重定向";
-                cell.detailTextLabel.text = @"实验性 · 用于 Cronet / 视频流";
+                cell.detailTextLabel.text = @"SOCKS5 建议开启 · 接管 Cronet / 视频流";
                 self.socketSwitch = [self switchInCell:cell on:settings.socketHookEnabled
                                                 action:@selector(socketChanged:)];
             } else {
                 cell.textLabel.text = @"阻断 QUIC (UDP/443)";
+                cell.detailTextLabel.text = @"独立于低级重定向生效";
                 self.quicSwitch = [self switchInCell:cell on:settings.blockQUIC
                                               action:@selector(quicChanged:)];
             }
@@ -502,7 +503,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionMaster:
             return @"代理设置仅对当前应用生效，双指长按可随时重新打开此面板。";
         case PPPSectionAdvanced:
-            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。低级重定向会接管 TCP 连接并以 SOCKS5 或 HTTP CONNECT 转发；系统 DNS 结果会被反查为域名交给代理远程解析。QUIC 走 UDP 无法经 TCP 代理转发，阻断 UDP/443 可促使其回退到 TCP。";
+            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名交给代理远端解析。\nSOCKS5 若不开启低级重定向，连接由 CFNetwork 的 SOCKSEnable 处理：DNS 在本机解析、域名不会交给代理，视频/页面容易失败 —— 此时请改用 HTTP 代理类型，或开启低级重定向。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
                     @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。视频无法播放时打开「详细日志」，在「查看运行日志」里检查 SOCKS5 错误码 / HTTP 状态码与失败原因。",

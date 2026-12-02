@@ -262,6 +262,9 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 | TrollFools 注入失败 | 目标必须是已解密 IPA / TrollStore 安装的 App；App Store 加密二进制不可注入 |
 | YouTube 更新后失效 | 重新注入（TrollFools 会在 App 更新时自动禁用插件） |
 | 保存按钮灰色 | 服务器为空或端口不在 1–65535 |
+| SOCKS5 不行、HTTP 可以 | 看 `socket=` 是否为 0。SOCKS5 在 NSURLSession 层由 CFNetwork 本地解析 DNS；开启「低级 Socket 重定向」（会以 `ATYP=DOMAIN` 把域名交给代理远端解析），或改用 HTTP 类型 |
+| 日志里只有 `connectionProxyDictionary getter`、没有任何连接记录 | `socket=0`：TCP 没被接管，只能证明字典注入成功，不能证明请求走了代理。见下方「实战」 |
+| 启动行版本是 `0.2.0-dev+local` | 导入的是早期被 `make verify` 覆盖过版本字符串的 `PerAppProxy.dylib`；请改用最终 artifact 里带版本号的 `PerAppProxy-<版本>.dylib` |
 
 ### 日志怎么看
 
@@ -276,6 +279,41 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 ```
 [PerAppProxy][I] PerAppProxy/0.2.0-dev.42+a1b2c3d starting in com.google.ios.youtube
 ```
+
+### 实战：读懂 `socket=0` 的日志
+
+启动行后面的 `published:` / `ready` 行现在会直接打印能力矩阵：
+
+```
+[I] [cfg] published: enabled=1 socket=0 quic=1 type=SOCKS5 host=192.168.3.9 port=7891 valid=1
+[I] [cfg] 能力: TCP代理=关 QUIC阻断=开 DNS=本机(CFNetwork)
+[W] [cfg] SOCKS5 未启用低级重定向：连接由 CFNetwork 的 SOCKSEnable 处理，DNS 在本机解析...
+```
+
+**`socket=0` 是最关键的一行**，含义：
+
+- `connect()` hook 虽然已安装（`socket hook installed ...`），但 **TCP 连接完全没有被接管**。日志里因此不会有任何 `已代理 xxx` / `代理失败` / `阻断 QUIC` 这类连接级记录 —— 只有 `connectionProxyDictionary getter` 被反复读取（这是 NSLog 打印的多行字典，续行没有时间戳，别误以为是几千条独立日志）。
+- 这类日志**只能证明代理字典注入成功、Ping 成功**，不能证明请求真的走了代理。失败发生在 CFNetwork / Cronet 内部，进程内 hook 看不到。
+- 早期版本「阻断 QUIC」也被 `socket=0` 一起短路，是纯粹的摆设；现已解耦，只要总开关开着就会拦 UDP/443，日志里会出现 `阻断 QUIC UDP/443 → ...`。
+
+**为什么 SOCKS5 不行、HTTP 可以**（同一台代理、不同端口）：
+
+| | NSURLSession 层由谁处理 | DNS 在哪解析 |
+| --- | --- | --- |
+| HTTP / HTTPS | `HTTPEnable` + `HTTPSEnable`，对 HTTPS 发 `CONNECT 域名:443` | **代理远端**解析，域名直接交给代理 |
+| SOCKS5 | `SOCKSEnable` 一组键，由 CFNetwork 建立 SOCKS 会话 | **本机**解析，SOCKS5 报文里带的是 IP（不是 `ATYP=DOMAIN`） |
+
+在 DNS 被污染的网络里，本机解析 YouTube 域名拿到错误 IP，SOCKS5 会老老实实去连那个 IP → 失败；HTTP CONNECT 把域名交给代理远端解析 → 正常。**只有开启「低级 Socket 重定向」，我们才会把 `getaddrinfo` 的结果反查成域名并用 `ATYP=DOMAIN` 发出去**，SOCKS5 才等价于远端 DNS。
+
+推荐组合：
+
+| 场景 | 代理类型 | 低级 Socket 重定向 | 阻断 QUIC |
+| --- | --- | --- | --- |
+| 只求首页 / 图片 / API 可用 | HTTP（端口填 HTTP / mixed 端口） | 关 | 开 |
+| SOCKS5 想覆盖视频 | SOCKS5 | **开** | 开 |
+| 不折腾、已验证视频可播 | HTTP | 关 | 开 |
+
+> 详细日志开启时，`connectionProxyDictionary getter` 的字典打印已改为 10 秒限流一行，避免刷屏拖慢应用。
 
 ---
 

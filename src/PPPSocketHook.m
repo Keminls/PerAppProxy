@@ -505,7 +505,11 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
     if (!ppp_orig_connect) { errno = EIO; return -1; }
 
     PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
-    if (ppp_bypass || !cfg.enabled || !cfg.socketHookEnabled || !addr || !cfg.proxyValid) {
+    // Only the master switch gates the cheap checks. TCP redirection is gated
+    // separately further down: QUIC blocking must NOT depend on it, otherwise
+    // the default-on "阻断 QUIC" switch is a silent no-op for every user who
+    // leaves the experimental low-level redirection off (the common case).
+    if (ppp_bypass || !cfg.enabled || !addr) {
         return ppp_orig_connect(fd, addr, length);
     }
 
@@ -518,6 +522,7 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
 
     // QUIC is UDP/443. An HTTP or SOCKS TCP proxy cannot carry it, so refuse
     // the association and let Cronet fall back to TCP/TLS where we can see it.
+    // Independent of socketHookEnabled on purpose.
     if (socketType == SOCK_DGRAM) {
         if (cfg.blockQUIC && destinationPort == 443) {
             NSString *endpoint = [NSString stringWithFormat:@"%@:%d",
@@ -529,6 +534,13 @@ static int ppp_connect(int fd, const struct sockaddr *addr, socklen_t length) {
             errno = ECONNREFUSED;
             return -1;
         }
+        return ppp_orig_connect(fd, addr, length);
+    }
+
+    // TCP proxying is the experimental opt-in part. With this off we still
+    // block QUIC above, but every TCP connect goes through untouched and is
+    // (hopefully) handled by NSURLSession's connectionProxyDictionary.
+    if (!cfg.socketHookEnabled || !cfg.proxyValid) {
         return ppp_orig_connect(fd, addr, length);
     }
 
@@ -750,7 +762,7 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile,
                 dlsym(RTLD_DEFAULT, "getaddrinfo");
         }
         PPPLogWrite(PPPLogLevelInfo, @"hook",
-                    @"socket hook installed (connect=%@ getaddrinfo=%@, inactive until enabled)",
+                    @"socket hook installed (connect=%@ getaddrinfo=%@) | TCP 代理需开启「低级重定向」；QUIC 阻断随总开关独立生效",
                     ppp_orig_connect ? @"OK" : @"MISSING",
                     ppp_orig_getaddrinfo ? @"OK" : @"MISSING");
     });
