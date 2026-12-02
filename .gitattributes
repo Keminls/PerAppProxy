@@ -1,0 +1,12 @@
+# GitHub Actions checks out on macOS. CRLF in Makefile / shell scripts breaks
+# `make` ("missing separator") and bash. Force LF everywhere.
+* text=auto eol=lf
+
+Makefile       text eol=lf
+*.sh           text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf
+*.m            text eol=lf
+*.h            text eol=lf
+*.c            text eol=lf
+*.md           text eol=lf
