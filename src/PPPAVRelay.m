@@ -74,8 +74,11 @@ static NSURL *PPPAVMaybeWrap(NSURL *url, NSString *where) {
         return nil;
     }
     PPPLogRecordVideoRelayRewrite();
+    // This runs inside AVURLAsset's own initialiser. Keep the logging cheap:
+    // one line per host per five seconds is plenty to prove the rewrite fired,
+    // and it keeps Foundation work off a path AVFoundation owns.
     PPPLogThrottled([NSString stringWithFormat:@"video-wrap-%@", url.host ?: @""],
-                    2.0, PPPLogLevelInfo, @"video",
+                    5.0, PPPLogLevelInfo, @"video",
                     @"改写 %@%@ → %@（%@）", url.host ?: @"?", url.path ?: @"",
                     PPPMediaServerDescription(), where);
     return wrapped;

@@ -3,6 +3,7 @@
 #import "PPPGestureTrigger.h"
 #import "PPPAVRelay.h"
 #import "PPPCrashGuard.h"
+#import "PPPMediaServer.h"
 #import "PPPSettings.h"
 #import "PPPRuntimeConfig.h"
 #import "PPPLog.h"
@@ -38,6 +39,16 @@ static void PPPInitialize(void) {
             // referenced so `strings | grep PerAppProxy/` shows the version.
             PPPLogWrite(PPPLogLevelInfo, @"init", @"%s starting in %@",
                         PPPVersionCString(), bundleID);
+
+            // A jetsam / watchdog kill is SIGKILL: the crash guard cannot see
+            // it, which is why "opening a video closes the app" arrived with
+            // no [crash] section at all. The media path leaves breadcrumbs
+            // instead; show what the previous launch reached.
+            NSString *trace = PPPMediaServerPreviousTrace();
+            if (trace.length) {
+                PPPLogWrite(PPPLogLevelInfo, @"video",
+                            @"上次运行的媒体链路最后几步（SIGKILL 也能留下）：\n%@", trace);
+            }
 
             [[PPPSettings shared] reload];   // also publishes the runtime snapshot
             [PPPProxyEngine install];

@@ -417,16 +417,24 @@ dev.24 第一次让视频真正走通（`取数 67 · 回填成功 65`），代�
 | HEAD 探测被改成完整 GET | 每个探测请求都可能拉一整个文件进内存 |
 | hook 了 `AVPlayerItem -initWithAsset:automaticallyLoadedAssetKeys:`，并在 init 后访问 `item.asset` | 在播放器最热的初始化路径上触碰 App 自己的 `AVAsset` 子类；Swift 的 `precondition`/`fatalError` 抛的是 SIGTRAP/SIGILL，`@try` 抓不到 |
 
-### 12.2 dev.25 的处置
+### 12.2 dev.25 的处置，以及它为什么反而更糟
 
-- **只 hook `AVURLAsset` 的两个 URL 入口**。`AVPlayerItem` / `AVPlayer` 的观测 hook 全部移除：它们对功能没有贡献（改写发生在 asset 创建时），却是唯一会插进播放器 init 路径的代码。
-- **并发 24 → 8，并改为排队**。超出并发的连接不再回 `503`（那会让播放器把分片当失败），而是在 accept 侧等信号量，内核 backlog 接住它们。上限与上游 `NSURLSession` 的 per-host 8 对齐。
-- **单次响应体硬上限 32 MiB**。上游忽略 `Range`、开始回整个文件时直接 `502` 并记录，而不是把文件读进堆里。
-- **HEAD 走真 HEAD**，用上游的 `Content-Length` 回答，不再为探测下载整个文件。
-- **客户端线程整体 `@try/@catch`**。ObjC 异常逃出 pthread 会直接终止进程，之前这条路径完全没有保护。
-- **失败即回退原 URL**：改写环节任何异常都退回原始地址，宁可这条视频不走代理，也不让 asset 初始化失败。
+dev.25 的五个改动方向都对，但**排队那一项把问题从「内存」换成了「卡死」**：
 
-### 12.3 闪退怎么定位
+- 并发 24 → 8，超出并发的连接**在 accept 侧无限期等信号量**。播放器打开一个视频会同时发起主 playlist、子 playlist、若干个分片和若干预加载，很容易超过 8 个 —— 于是**监听线程自己停住了**，内核 backlog 被填满，后面所有请求连 TCP 都建不起来。播放器在等一个永远不会被 accept 的连接，主线程跟着等，最后被 watchdog 杀掉。在用户看来就是「一打开视频就闪退」。
+- 其余几项则是对的，保留：只 hook `AVURLAsset` 的两个 URL 入口（`AVPlayerItem` / `AVPlayer` 的观测 hook 会插进播放器 init 路径，Swift 的 `precondition` 抛 SIGTRAP，`@try` 抓不到）、HEAD 走真 HEAD、客户端线程整体 `@try/@catch`、改写失败回退原 URL。
+
+### 12.3 dev.26：不再排队、不再整包缓冲、会自己熔断
+
+| 改动 | 解决的 |
+|---|---|
+| **accept 循环永不阻塞**；准入等待挪进客户端线程，最多 1.5 s，超时立刻回 `503 + Retry-After: 1` | 监听线程被占满后彻底停止服务，导致播放器请求悬挂 → watchdog kill |
+| **流式转发**：`NSURLSessionDataDelegate` 的 `didReceiveData` 直接写 socket，峰值内存只有一个 transfer chunk | 之前用 completion-handler 的 dataTask，body 必须**先整包落进 `NSData`** 才能被看到；32 MiB 的上限是在**已经分配完之后**才检查，等于没有。上游忽略 Range 回整文件时直接 jetsam |
+| 去掉了 `32 MiB 上限`、本地 Range 裁剪、`Content-Length: -1` | 不再需要「先缓冲再判断」，这些代码连同它们的错误分支一起删除 |
+| **熔断**：连续 6 次真实失败后暂停转发 120 秒，期间视频走直连 | 转发链路本身有问题时，宁可视频不播，也不让 App 反复被杀。拖动进度条、暂停、切下一个视频造成的客户端断开**不计入**失败 |
+| **黑匣子**：媒体链路每个阶段往 `tmp/ppp_media_trace.txt` 写一行（`open/write/close`，无锁无分配） | SIGKILL 无法被任何 handler 捕获 —— 这正是之前「闪退但日志里没有 `[crash]`」的原因。下次启动会把上一次的最后 14 行打进 `[video]` 日志 |
+
+### 12.4 闪退怎么定位
 
 dev.25 起会记录**上一次运行是怎么死的**：
 
@@ -434,7 +442,17 @@ dev.25 起会记录**上一次运行是怎么死的**：
 - `SIGABRT / SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGTRAP` 各装一个 handler（Swift 的 `fatalError`、强制解包崩溃落在 SIGTRAP/SIGILL）；
 - 写到 `tmp/ppp_last_crash.txt`，内容包含信号名、崩溃时正在服务的媒体请求、以及 backtrace；写完后恢复默认处理并 `raise`，所以系统自己的崩溃日志仍然会生成。
 
-下次启动时，这段内容会出现在 `[crash]` 日志行和「连接统计」的「上次运行崩溃」一段里。看到 `SIGKILL` 之外没有记录、且崩溃发生在播放一段时间之后，基本就是内存（jetsam）而不是代码 bug。
+**如果日志里没有「上次运行崩溃」这一段**，说明进程是被 `SIGKILL` 拿走的（jetsam 内存超限，或 watchdog 卡死），这时代码层的问题看不到 —— 但 dev.26 的媒体链路黑匣子会留下最后一步，形如：
+
+```
+16:50:02.741 listen 57523
+16:50:09.116 serve video.twimg.com/amplify_video/.../pl/...m3u8
+16:50:09.208 done .../pl/...m3u8 1832
+16:50:09.311 serve video.twimg.com/.../seg-1.m4s
+```
+
+「最后一行是 `serve` 且没有对应的 `done`/`fail`」= 死在取流途中；「连 `serve` 都没有」= 死在改写或播放器初始化；「出现 `busy`」= 并发打满了。把这几行贴出来即可定位。
+
 
 ---
 

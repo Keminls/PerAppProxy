@@ -32,6 +32,14 @@ FOUNDATION_EXPORT BOOL PPPMediaServerIsLocalURL(NSURL *url);
  *  take a lock, or touch Foundation. */
 FOUNDATION_EXPORT const char *PPPMediaServerActivity(void);
 
+/** Last stages recorded by the previous launch, or nil.
+ *
+ *  A jetsam / watchdog kill sends SIGKILL, which no crash handler can catch.
+ *  The media path therefore leaves a one-line breadcrumb per stage in a small
+ *  file; this reads (and clears) what the previous launch left behind, so a
+ *  build that dies still says where it died. Call once at startup. */
+FOUNDATION_EXPORT NSString * _Nullable PPPMediaServerPreviousTrace(void);
+
 NS_ASSUME_NONNULL_END
 
 #endif /* PPPMediaServer_h */
