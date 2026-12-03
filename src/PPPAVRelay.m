@@ -224,6 +224,15 @@ static NSData *PPPAVRewritePlaylist(NSData *data, NSUInteger *outCount) {
 - (BOOL)resourceLoader:(AVAssetResourceLoader *)resourceLoader
     shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)loadingRequest {
     @try {
+        // The single most informative line in the whole feature: without it,
+        // "rewritten but never served" is indistinguishable from a failed
+        // download. Info level on purpose — this fires once per media chunk
+        // group, not on a hot path.
+        PPPLogRecordVideoRelayServe();
+        NSURL *requested = loadingRequest.request.URL;
+        PPPLogThrottled([NSString stringWithFormat:@"video-serve-%@", requested.path ?: @""],
+                        2.0, PPPLogLevelInfo, @"video", @"取数 %@%@",
+                        requested.host ?: @"?", requested.path ?: @"");
         [self startLoading:loadingRequest];
         return YES;
     } @catch (NSException *exception) {
@@ -464,19 +473,67 @@ static NSData *PPPAVRewritePlaylist(NSData *data, NSUInteger *outCount) {
 
 #pragma mark - AVFoundation hooks
 
+/** The delegate queue. Apple documents this as the queue on which the
+ *  resource loader calls the delegate; a concurrent global queue is not a
+ *  valid substitute (ordering is undefined and AVFoundation may drop the
+ *  assignment entirely). One serial queue for the process is enough — the
+ *  relay only hands bytes back, it does no blocking work on it. */
+static dispatch_queue_t PPPAVDelegateQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.perappproxy.avrelay", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static BOOL PPPAVDelegateIsAttached(AVAssetResourceLoader *loader) {
+    if (!loader) return NO;
+    @try {
+        return loader.delegate == (id)[PPPAVRelay shared];
+    } @catch (NSException *exception) {
+        return NO;   // older SDKs without the accessor: assume best effort
+    }
+}
+
 static void PPPAVMarkAsset(AVURLAsset *asset, NSURL *original) {
     @try {
         AVAssetResourceLoader *loader = asset.resourceLoader;
-        if (!loader) return;
+        if (!loader) {
+            PPPLogThrottled(@"video-noloader", 5.0, PPPLogLevelWarning, @"video",
+                            @"%@ 没有 resourceLoader，无法接管", original.host ?: @"?");
+            PPPLogRecordVideoRelayAttach(NO);
+            return;
+        }
         objc_setAssociatedObject(asset, &PPPAVMarkKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [loader setDelegate:[PPPAVRelay shared]
-                      queue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)];
+        [loader setDelegate:[PPPAVRelay shared] queue:PPPAVDelegateQueue()];
         PPPLogRecordVideoRelayRewrite();
+
+        BOOL attached = PPPAVDelegateIsAttached(loader);
+        PPPLogRecordVideoRelayAttach(attached);
+        if (!attached) {
+            // Some builds discard a delegate assigned immediately after a
+            // custom-scheme asset is created. One retry on the next runloop
+            // is enough and cannot lose a race with the player, which cannot
+            // start loading before it returns to its caller.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                           PPPAVDelegateQueue(), ^{
+                @try {
+                    [loader setDelegate:[PPPAVRelay shared] queue:PPPAVDelegateQueue()];
+                    if (PPPAVDelegateIsAttached(loader)) {
+                        PPPLogWrite(PPPLogLevelDebug, @"video", @"接管重试成功: %@",
+                                    original.host ?: @"?");
+                    }
+                } @catch (NSException *exception) { (void)exception; }
+            });
+        }
         PPPLogThrottled(@"video-rewrite", 2.0, PPPLogLevelInfo, @"video",
-                        @"改写 %@%@ → 自定义 scheme，改由 NSURLSession(带代理) 加载",
-                        original.host ?: @"?", original.path ?: @"");
+                        @"改写 %@%@ → 自定义 scheme%@",
+                        original.host ?: @"?", original.path ?: @"",
+                        attached ? @"，已接管" : @"，接管待重试");
     } @catch (NSException *exception) {
         PPPLogWrite(PPPLogLevelWarning, @"video", @"标记资源异常: %@", exception);
+        PPPLogRecordVideoRelayAttach(NO);
     }
 }
 
@@ -507,6 +564,91 @@ static void PPPAVMarkAsset(AVURLAsset *asset, NSURL *original) {
     AVURLAsset *asset = [self pppav_URLAssetWithURL:(rewritten ?: URL) options:options];
     if (rewritten && asset) PPPAVMarkAsset(asset, URL);
     return asset;
+}
+
+@end
+
+#pragma mark - Player-side re-assertion
+
+/**
+ * Players rarely hand the asset straight to AVPlayerItem. They build the item
+ * from the asset, from the asset's URL, or from a copy — and a copy carries a
+ * fresh resource loader with no delegate. Re-asserting here costs one pointer
+ * comparison and covers the case where AVURLAsset was rewritten but the
+ * loading instance never inherited the delegate.
+ *
+ * The log line is equally important: it answers "does the player even see our
+ * rewritten URL?" which is the question the dev.22 counters could not.
+ */
+static void PPPAVReassertForAsset(AVAsset *asset, NSString *where) {
+    if (![asset isKindOfClass:[AVURLAsset class]]) return;
+    AVURLAsset *urlAsset = (AVURLAsset *)asset;
+    NSURL *url = urlAsset.URL;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:kPPPSchemeHTTPS] &&
+        ![scheme isEqualToString:kPPPSchemeHTTP]) return;
+
+    PPPLogThrottled(@"video-player-sees", 2.0, PPPLogLevelInfo, @"video",
+                    @"播放器(%@)使用自定义 scheme: %@%@",
+                    where, url.host ?: @"?", url.path ?: @"");
+    @try {
+        AVAssetResourceLoader *loader = urlAsset.resourceLoader;
+        if (loader && !PPPAVDelegateIsAttached(loader)) {
+            [loader setDelegate:[PPPAVRelay shared] queue:PPPAVDelegateQueue()];
+            PPPLogWrite(PPPLogLevelDebug, @"video", @"播放器侧补挂 delegate: %@", where);
+        }
+    } @catch (NSException *exception) { (void)exception; }
+}
+
+static void PPPAVNoteURL(NSURL *url, NSString *where) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:kPPPSchemeHTTPS] &&
+        ![scheme isEqualToString:kPPPSchemeHTTP]) return;
+    PPPLogThrottled(@"video-player-url", 2.0, PPPLogLevelInfo, @"video",
+                    @"播放器(%@)收到自定义 scheme URL: %@%@",
+                    where, url.host ?: @"?", url.path ?: @"");
+}
+
+@implementation AVPlayerItem (PPPAVRelayHooks)
+
+- (instancetype)pppav_itemInitWithURL:(NSURL *)URL {
+    PPPAVNoteURL(URL, @"AVPlayerItem -initWithURL:");
+    AVPlayerItem *item = [self pppav_itemInitWithURL:URL];
+    @try { PPPAVReassertForAsset(item.asset, @"AVPlayerItem(URL)"); }
+    @catch (NSException *exception) { (void)exception; }
+    return item;
+}
+
++ (instancetype)pppav_playerItemWithURL:(NSURL *)URL {
+    PPPAVNoteURL(URL, @"AVPlayerItem +playerItemWithURL:");
+    AVPlayerItem *item = [self pppav_playerItemWithURL:URL];
+    @try { PPPAVReassertForAsset(item.asset, @"AVPlayerItem(+URL)"); }
+    @catch (NSException *exception) { (void)exception; }
+    return item;
+}
+
+- (instancetype)pppav_initWithAsset:(AVAsset *)asset
+      automaticallyLoadedAssetKeys:(NSArray<NSString *> *)keys {
+    AVPlayerItem *item = [self pppav_initWithAsset:asset
+                        automaticallyLoadedAssetKeys:keys];
+    @try {
+        PPPAVReassertForAsset(item.asset, @"AVPlayerItem");
+    } @catch (NSException *exception) { (void)exception; }
+    return item;
+}
+
+@end
+
+@implementation AVPlayer (PPPAVRelayHooks)
+
+- (instancetype)pppav_playerInitWithURL:(NSURL *)URL {
+    PPPAVNoteURL(URL, @"AVPlayer -initWithURL:");
+    return [self pppav_playerInitWithURL:URL];
+}
+
++ (instancetype)pppav_playerWithURL:(NSURL *)URL {
+    PPPAVNoteURL(URL, @"AVPlayer +playerWithURL:");
+    return [self pppav_playerWithURL:URL];
 }
 
 @end
@@ -561,6 +703,24 @@ static void PPPAVInstallWithRetry(int attempt) {
                          @selector(pppav_initWithURL:options:), NO);
             PPPAVSwizzle(urlAsset, @selector(URLAssetWithURL:options:),
                          @selector(pppav_URLAssetWithURL:options:), YES);
+
+            Class item = objc_getClass("AVPlayerItem");
+            if (item) {
+                PPPAVSwizzle(item, @selector(initWithURL:),
+                             @selector(pppav_itemInitWithURL:), NO);
+                PPPAVSwizzle(item, @selector(playerItemWithURL:),
+                             @selector(pppav_playerItemWithURL:), YES);
+                PPPAVSwizzle(item, @selector(initWithAsset:automaticallyLoadedAssetKeys:),
+                             @selector(pppav_initWithAsset:automaticallyLoadedAssetKeys:), NO);
+            }
+            Class player = objc_getClass("AVPlayer");
+            if (player) {
+                PPPAVSwizzle(player, @selector(initWithURL:),
+                             @selector(pppav_playerInitWithURL:), NO);
+                PPPAVSwizzle(player, @selector(playerWithURL:),
+                             @selector(pppav_playerWithURL:), YES);
+            }
+
             PPPLogWrite(PPPLogLevelInfo, @"video",
                 @"视频转发已安装：仅改写视频 CDN / 视频后缀的资源，字节经带代理的 NSURLSession 加载");
         } @catch (NSException *exception) {

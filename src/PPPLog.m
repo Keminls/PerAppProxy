@@ -55,6 +55,9 @@ typedef struct {
     double     maxMs;
     NSUInteger videoHooks;
     NSUInteger videoRewrites;
+    NSUInteger videoAttach;
+    NSUInteger videoAttachFailed;
+    NSUInteger videoServe;
     NSUInteger videoOK;
     NSUInteger videoFails;
 } PPPStats;
@@ -210,6 +213,21 @@ void PPPLogRecordVideoRelayRewrite(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+void PPPLogRecordVideoRelayAttach(BOOL verified) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    if (verified) g_stats.videoAttach++;
+    else          g_stats.videoAttachFailed++;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void PPPLogRecordVideoRelayServe(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.videoServe++;
+    pthread_mutex_unlock(&g_lock);
+}
+
 void PPPLogRecordVideoRelayOK(void) {
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
@@ -238,6 +256,30 @@ NSUInteger PPPLogVideoRelayRewriteCount(void) {
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
     NSUInteger n = g_stats.videoRewrites;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogVideoRelayAttachCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoAttach;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogVideoRelayAttachFailedCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoAttachFailed;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogVideoRelayServeCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoServe;
     pthread_mutex_unlock(&g_lock);
     return n;
 }
@@ -323,8 +365,11 @@ NSString *PPPLogDiagnosticsReport(void) {
     }
 
     [report appendString:@"\n── 视频转发（AVFoundation）──\n"];
-    [report appendFormat:@"命中 %lu · 改写 %lu · 回填成功 %lu · 回填失败 %lu\n",
+    [report appendFormat:@"命中 %lu · 改写 %lu · 接管 %lu(失败 %lu) · 取数 %lu\n",
      (unsigned long)s.videoHooks, (unsigned long)s.videoRewrites,
+     (unsigned long)s.videoAttach, (unsigned long)s.videoAttachFailed,
+     (unsigned long)s.videoServe];
+    [report appendFormat:@"回填成功 %lu · 回填失败 %lu\n",
      (unsigned long)s.videoOK, (unsigned long)s.videoFails];
     if (s.videoFails > 0) {
         [report appendFormat:@"最后一次失败：%@\n",
@@ -339,12 +384,22 @@ NSString *PPPLogDiagnosticsReport(void) {
          @"判读：命中了 AVURLAsset 但未改写 —— 该资源域名不在视频 CDN 白名单内。\n"
          @"  dev.22 起只改写 video.twimg.com / googlevideo 等视频 CDN 与\n"
          @"  .m3u8/.mp4/.m4s/.ts 等视频后缀，避免影响其它 AVURLAsset 引发闪退。\n"];
+    } else if (s.videoAttachFailed > 0 && s.videoAttach == 0) {
+        [report appendString:
+         @"判读：改写成功但 delegate 挂不上 —— AVFoundation 没把这次赋值当回事。\n"
+         @"  这是接管层的问题，不是网络问题。\n"];
+    } else if (s.videoServe == 0) {
+        [report appendString:
+         @"判读：改写成功、delegate 也挂上了，但播放器从不来取数据（取数 0）。\n"
+         @"  说明 AVFoundation 根本没把这个资源交给 resource loader：\n"
+         @"  多半是播放器用别的实例/入口加载媒体，或该 URL 被它自己重新解析过。\n"
+         @"  这是 dev.23 重点排查的方向。\n"];
     } else if (s.videoOK == 0) {
-        [report appendString:@"判读：已改写但从未回填成功，看上方失败原因与 [video] 日志。\n"];
+        [report appendString:@"判读：播放器来取数了但从未回填成功，看上方失败原因与 [video] 日志。\n"];
     } else if (s.videoFails > 0) {
         [report appendString:@"判读：部分分片回填失败，播放可能中断；对照上方失败原因。\n"];
     } else {
-        [report appendString:@"判读：转发链路全通（改写 → 回填成功）。画面仍不出则不是网络问题。\n"];
+        [report appendString:@"判读：转发链路全通（改写 → 取数 → 回填成功）。画面仍不出则不是网络问题。\n"];
     }
     return report;
 }

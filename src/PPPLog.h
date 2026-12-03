@@ -41,10 +41,19 @@ FOUNDATION_EXPORT void PPPLogThrottled(NSString *key, NSTimeInterval minInterval
  *  chain breaks instead of "video does not play". */
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayHook(void);
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayRewrite(void);
+/** Delegate successfully attached to an asset's resource loader, and the
+ *  player actually asked us for bytes. These two are separate on purpose:
+ *  "rewritten but never asked" means AVFoundation never consulted us, which
+ *  is a different bug from a failed download. */
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayAttach(BOOL verified);
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayServe(void);
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayOK(void);
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayFail(NSString *reason);
 FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayHookCount(void);
 FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayRewriteCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayAttachCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayAttachFailedCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayServeCount(void);
 FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayOKCount(void);
 FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayFailCount(void);
 FOUNDATION_EXPORT NSString * _Nullable PPPLogLastVideoFailure(void);
