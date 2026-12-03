@@ -30,6 +30,7 @@ CFLAGS := \
 	-fvisibility=hidden \
 	-Wall -Wextra -Wno-unused-parameter -Wno-unused-command-line-argument \
 	-framework Foundation -framework UIKit -framework CFNetwork \
+	-framework AVFoundation -framework MobileCoreServices \
 	-Wl,-install_name,@rpath/PerAppProxy.dylib \
 	-Wl,-undefined,dynamic_lookup
 

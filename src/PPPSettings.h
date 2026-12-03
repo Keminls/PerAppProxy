@@ -40,6 +40,11 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
 @property (nonatomic, assign) BOOL blockQUIC;          // fail UDP/443 to force TCP fallback
 @property (nonatomic, assign) BOOL proxyCalls;         // reserved: proxy for call/streaming subsystems
 @property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
+/** Route AVFoundation media loads through our proxied NSURLSession.
+ *  AVPlayer has its own network stack and ignores the session proxy
+ *  dictionary, so video stays direct unless this is on. Default OFF:
+ *  the rewrite touches a system class and must stay opt-in. */
+@property (nonatomic, assign) BOOL videoRelayEnabled;
 @property (nonatomic, strong) NSMutableArray<PPPProxyProfile *> *profiles;
 @property (nonatomic, assign) NSInteger activeIndex;
 

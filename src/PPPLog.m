@@ -53,10 +53,15 @@ typedef struct {
     NSUInteger timed;
     double     totalMs;
     double     maxMs;
+    NSUInteger videoHooks;
+    NSUInteger videoRewrites;
+    NSUInteger videoOK;
+    NSUInteger videoFails;
 } PPPStats;
 
 static PPPStats g_stats;
 static NSMutableArray<NSString *> *g_recentFailures = nil;
+static NSString *g_lastVideoFailure = nil;
 
 static NSString *PPPLevelName(PPPLogLevel level) {
     switch (level) {
@@ -191,11 +196,82 @@ void PPPLogRecordBlockedQUIC(NSString *endpoint) {
     pthread_mutex_unlock(&g_lock);
 }
 
+void PPPLogRecordVideoRelayHook(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.videoHooks++;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void PPPLogRecordVideoRelayRewrite(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.videoRewrites++;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void PPPLogRecordVideoRelayOK(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.videoOK++;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void PPPLogRecordVideoRelayFail(NSString *reason) {
+    NSString *copy = [reason copy];
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.videoFails++;
+    if (copy.length) g_lastVideoFailure = copy;
+    pthread_mutex_unlock(&g_lock);
+}
+
+NSUInteger PPPLogVideoRelayHookCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoHooks;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogVideoRelayRewriteCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoRewrites;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogVideoRelayOKCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoOK;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSUInteger PPPLogVideoRelayFailCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoFails;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSString *PPPLogLastVideoFailure(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSString *s = g_lastVideoFailure;
+    pthread_mutex_unlock(&g_lock);
+    return s;
+}
+
 void PPPLogResetStats(void) {
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
     memset(&g_stats, 0, sizeof(g_stats));
     [g_recentFailures removeAllObjects];
+    g_lastVideoFailure = nil;
     g_suppressed = 0;
     [g_throttle removeAllObjects];
     pthread_mutex_unlock(&g_lock);
@@ -224,6 +300,7 @@ NSString *PPPLogDiagnosticsReport(void) {
     NSUInteger suppressed = g_suppressed;
     NSArray *failures = [g_recentFailures copy];
     NSUInteger buffered = g_lines.count;
+    NSString *lastVideoFailure = [g_lastVideoFailure copy];
     pthread_mutex_unlock(&g_lock);
 
     double avg = s.timed ? (s.totalMs / (double)s.timed) : 0;
@@ -243,6 +320,31 @@ NSString *PPPLogDiagnosticsReport(void) {
         [report appendString:@"  （无）\n"];
     } else {
         for (NSString *line in failures) [report appendFormat:@"  %@\n", line];
+    }
+
+    [report appendString:@"\n── 视频转发（AVFoundation）──\n"];
+    [report appendFormat:@"命中 %lu · 改写 %lu · 回填成功 %lu · 回填失败 %lu\n",
+     (unsigned long)s.videoHooks, (unsigned long)s.videoRewrites,
+     (unsigned long)s.videoOK, (unsigned long)s.videoFails];
+    if (s.videoFails > 0) {
+        [report appendFormat:@"最后一次失败：%@\n",
+         lastVideoFailure.length ? lastVideoFailure : @"（无描述）"];
+    }
+    if (s.videoHooks == 0) {
+        [report appendString:
+         @"判读：一次都没命中 AVURLAsset —— 视频要么没播放，要么走的不是这个入口。\n"
+         @"  转发开关只在播放视频时才会产生命中；请打开一个视频后再导出本报告。\n"];
+    } else if (s.videoRewrites == 0) {
+        [report appendString:
+         @"判读：命中了 AVURLAsset 但未改写 —— 该资源域名不在视频 CDN 白名单内。\n"
+         @"  dev.22 起只改写 video.twimg.com / googlevideo 等视频 CDN 与\n"
+         @"  .m3u8/.mp4/.m4s/.ts 等视频后缀，避免影响其它 AVURLAsset 引发闪退。\n"];
+    } else if (s.videoOK == 0) {
+        [report appendString:@"判读：已改写但从未回填成功，看上方失败原因与 [video] 日志。\n"];
+    } else if (s.videoFails > 0) {
+        [report appendString:@"判读：部分分片回填失败，播放可能中断；对照上方失败原因。\n"];
+    } else {
+        [report appendString:@"判读：转发链路全通（改写 → 回填成功）。画面仍不出则不是网络问题。\n"];
     }
     return report;
 }

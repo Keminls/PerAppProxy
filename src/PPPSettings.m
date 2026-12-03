@@ -94,6 +94,7 @@ static NSString * const kSocket   = @"PPP.socketHookEnabled";
 static NSString * const kQUIC     = @"PPP.blockQUIC";
 static NSString * const kCalls    = @"PPP.proxyCalls";
 static NSString * const kVerbose  = @"PPP.verboseLogging";
+static NSString * const kVideo    = @"PPP.videoRelayEnabled";
 static NSString * const kProfiles = @"PPP.profiles";
 static NSString * const kActive   = @"PPP.activeIndex";
 
@@ -138,6 +139,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     _blockQUIC          = [_defaults objectForKey:[self keyFor:kQUIC]]    ? [_defaults boolForKey:[self keyFor:kQUIC]]    : YES;
     _proxyCalls         = [_defaults objectForKey:[self keyFor:kCalls]]   ? [_defaults boolForKey:[self keyFor:kCalls]]   : NO;
     _verboseLogging     = [_defaults objectForKey:[self keyFor:kVerbose]] ? [_defaults boolForKey:[self keyFor:kVerbose]] : NO;
+    _videoRelayEnabled  = [_defaults objectForKey:[self keyFor:kVideo]]   ? [_defaults boolForKey:[self keyFor:kVideo]]   : NO;
     _activeIndex        = [_defaults objectForKey:[self keyFor:kActive]]  ? [_defaults integerForKey:[self keyFor:kActive]] : 0;
 
     NSArray *stored = [_defaults arrayForKey:[self keyFor:kProfiles]];
@@ -167,6 +169,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     [_defaults setBool:_blockQUIC         forKey:[self keyFor:kQUIC]];
     [_defaults setBool:_proxyCalls        forKey:[self keyFor:kCalls]];
     [_defaults setBool:_verboseLogging    forKey:[self keyFor:kVerbose]];
+    [_defaults setBool:_videoRelayEnabled  forKey:[self keyFor:kVideo]];
     [_defaults setInteger:_activeIndex    forKey:[self keyFor:kActive]];
 
     NSMutableArray *raw = [NSMutableArray arrayWithCapacity:_profiles.count];
@@ -177,8 +180,8 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // NSUserDefaults writes asynchronously; synchronize makes the change visible
     // immediately to any code path that reads defaults on another thread.
     [_defaults synchronize];
-    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d active=%ld profiles=%lu",
-           _enabled, _socketHookEnabled, _blockQUIC, _verboseLogging,
+    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d video=%d active=%ld profiles=%lu",
+           _enabled, _socketHookEnabled, _blockQUIC, _verboseLogging, _videoRelayEnabled,
            (long)_activeIndex, (unsigned long)_profiles.count);
     [self publish];
 }

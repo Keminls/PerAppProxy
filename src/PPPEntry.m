@@ -1,6 +1,7 @@
 #import "PPPProxyEngine.h"
 #import "PPPSocketHook.h"
 #import "PPPGestureTrigger.h"
+#import "PPPAVRelay.h"
 #import "PPPSettings.h"
 #import "PPPRuntimeConfig.h"
 #import "PPPLog.h"
@@ -35,6 +36,11 @@ static void PPPInitialize(void) {
             [[PPPSettings shared] reload];   // also publishes the runtime snapshot
             [PPPProxyEngine install];
             [PPPSocketHook install];
+
+            // No-op unless the user enabled video relay: AVFoundation media
+            // loads do not honour the session proxy dictionary, so video is
+            // the one thing a proxy dictionary alone can never fix.
+            PPPAVRelayInstall();
 
             PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
             PPPLogWrite(PPPLogLevelInfo, @"init",

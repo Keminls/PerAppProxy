@@ -337,7 +337,49 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 
 ---
 
-## 11. 合规与免责
+## 11. 视频为什么播不了，以及怎么修
+
+### 现象
+
+页面、列表、图片全部正常，代理日志里 `api.twitter.com`、`pbs.twimg.com` 都是 0.5–1.5s 的 HTTP 200，**只有视频一直转圈**。
+
+### 原因
+
+`connectionProxyDictionary` 只作用于 `NSURLSession`。而视频是 **AVFoundation 加载的**：`AVPlayer` / `AVURLAsset` 用自己的网络栈去取 m3u8 与分片，完全不看这个字典。于是同一份配置下，接口走代理、视频直连 —— 直连在国内必然失败，表现为「一切正常，只有视频不动」。
+
+这跟代理类型（HTTP / SOCKS5）、要不要开「低级重定向」都无关：即使 `connect()` 被成功接管，AVFoundation 的媒体连接也不一定经过它。
+
+### 做法
+
+打开「高级 → 视频代理转发（实验）」。原理是把视频资源的 URL 改写成私有 scheme（`ppphttps://`），注册 `AVAssetResourceLoader` 代理，再由插件自己那条**带代理字典**的 `NSURLSession` 下载字节回填给播放器。
+
+四个关键约束，缺一个就会「开了也没用」或「开了就闪退」：
+
+1. **只改视频**。白名单限定 `video.twimg.com`、`*.twimg.com`、`googlevideo.com` 等媒体 CDN，以及 `.m3u8/.mp4/.m4s/.ts` 等视频后缀。早期版本改写进程内**所有** `AVURLAsset`，App 里任何检查 `asset.URL.scheme` 的代码都会拿到意料之外的 URL —— 这是开视频开关就闪退的直接原因。
+2. **必须支持 `requestsAllDataToEndOfResource`**。AVFoundation 常用这个标志要求「一直给到文件末尾」。只回第一块就 `finishLoading`，播放器会认为数据到此为止，视频**永远播不出来**。现在按 1 MiB 分片续传到 EOF（单次请求上限 24 MiB，防止把整部电影读进内存）。
+3. **响应体必须截断到请求长度**。服务器忽略 `Range` 返回 200 时会把整个文件塞回来，不裁剪就是内存暴涨 → 被系统杀掉。
+4. **不 swizzle `AVAssetResourceLoader -setDelegate:queue:`**。全局交换会顶掉 App 自己的 delegate，App 内部状态错乱同样表现为闪退。现在只对我们自己改写过的 asset 设置 delegate。
+
+### 怎么确认它在工作
+
+播放一个视频，再打开「诊断 → 连接统计」，底部有「视频转发」一段：
+
+| 读数 | 含义 | 下一步 |
+|---|---|---|
+| 命中 0 | 播放器没走 `AVURLAsset` 的两个公开入口 | 贴出「打开视频那一刻」的日志，需要补 hook 入口 |
+| 命中 >0，改写 0 | 该资源域名不在白名单 | 把域名贴出来加进白名单 |
+| 改写 >0，成功 0 | 请求失败，看「最后一次失败」 | 多为分片服务器返回 403 / 拒绝 Range |
+| 成功 >0，失败 0 | 转发链路全通 | 画面仍不出则不是网络问题（编码 / DRM） |
+
+### 已知边界
+
+- 直播与部分 DRM 流（`#EXT-X-KEY:URI="skd://..."`）不会走这条路，播放仍会失败。
+- 开关默认关闭。它改写的是系统类，属于实验特性，不会默认打开。
+- 它与「自动化 / 短链域名拦截」这类功能无关；后者不在当前版本里。
+
+---
+
+## 12. 合规与免责
 
 - 本项目仅用于在**你自己合法取得的设备与应用**上做开发调试、网络配置研究。
 - **不提供、不托管、不分发**任何已解密 IPA、受版权保护的应用二进制或签名材料。
@@ -347,6 +389,6 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 
 ---
 
-## 12. License
+## 13. License
 
 MIT（见 `LICENSE`）。`src/fishhook.*` 来自 Facebook fishhook，BSD 3-Clause，已改函数前缀以避免符号冲突。

@@ -32,6 +32,23 @@ FOUNDATION_EXPORT void PPPLogThrottled(NSString *key, NSTimeInterval minInterval
                                        PPPLogLevel level, NSString *tag,
                                        NSString *format, ...) NS_FORMAT_FUNCTION(5, 6);
 
+#pragma mark - Video relay accounting
+
+/** AVFoundation loads media through its own network stack, so the injected
+ *  NSURLSession proxy dictionary does not apply to it. The relay rewrites the
+ *  media URL to a custom scheme and fetches the bytes through our proxied
+ *  session instead. Four counters make the report state exactly where that
+ *  chain breaks instead of "video does not play". */
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayHook(void);
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayRewrite(void);
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayOK(void);
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayFail(NSString *reason);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayHookCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayRewriteCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayOKCount(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayFailCount(void);
+FOUNDATION_EXPORT NSString * _Nullable PPPLogLastVideoFailure(void);
+
 #pragma mark - Connection accounting
 
 FOUNDATION_EXPORT void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,
