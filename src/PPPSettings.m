@@ -94,6 +94,7 @@ static NSString * const kSocket   = @"PPP.socketHookEnabled";
 static NSString * const kQUIC     = @"PPP.blockQUIC";
 static NSString * const kCalls    = @"PPP.proxyCalls";
 static NSString * const kVideoRelay = @"PPP.videoRelayEnabled";
+static NSString * const kTuning   = @"PPP.connectionTuningEnabled";
 static NSString * const kVerbose  = @"PPP.verboseLogging";
 static NSString * const kObserve = @"PPP.observationEnabled";
 static NSString * const kProbeHost = @"PPP.probeHost";
@@ -143,6 +144,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // Experimental: OFF by default. Turning it on installs AVFoundation
     // hooks; leaving it off keeps the dylib byte-for-byte passive for media.
     _videoRelayEnabled  = [_defaults objectForKey:[self keyFor:kVideoRelay]] ? [_defaults boolForKey:[self keyFor:kVideoRelay]] : NO;
+    _connectionTuningEnabled = [_defaults objectForKey:[self keyFor:kTuning]] ? [_defaults boolForKey:[self keyFor:kTuning]] : NO;
     _verboseLogging     = [_defaults objectForKey:[self keyFor:kVerbose]] ? [_defaults boolForKey:[self keyFor:kVerbose]] : NO;
     // Diagnostics are ON by default while we are chasing the X stall; the
     // panel has a switch to turn them off once the issue is understood.
@@ -180,6 +182,7 @@ static NSString * const kActive   = @"PPP.activeIndex";
     [_defaults setBool:_blockQUIC         forKey:[self keyFor:kQUIC]];
     [_defaults setBool:_proxyCalls        forKey:[self keyFor:kCalls]];
     [_defaults setBool:_videoRelayEnabled forKey:[self keyFor:kVideoRelay]];
+    [_defaults setBool:_connectionTuningEnabled forKey:[self keyFor:kTuning]];
     [_defaults setBool:_verboseLogging    forKey:[self keyFor:kVerbose]];
     [_defaults setBool:_observationEnabled forKey:[self keyFor:kObserve]];
     [_defaults setObject:(_probeHost ?: @"") forKey:[self keyFor:kProbeHost]];
@@ -193,10 +196,10 @@ static NSString * const kActive   = @"PPP.activeIndex";
     // NSUserDefaults writes asynchronously; synchronize makes the change visible
     // immediately to any code path that reads defaults on another thread.
     [_defaults synchronize];
-    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d obs=%d video=%d active=%ld profiles=%lu probe=%@",
+    PPPLog(@"settings saved: enabled=%d socket=%d quic=%d verbose=%d obs=%d video=%d tune=%d active=%ld profiles=%lu probe=%@",
            _enabled, _socketHookEnabled, _blockQUIC, _verboseLogging,
-           _observationEnabled, _videoRelayEnabled, (long)_activeIndex,
-           (unsigned long)_profiles.count, _probeHost ?: @"");
+           _observationEnabled, _videoRelayEnabled, _connectionTuningEnabled,
+           (long)_activeIndex, (unsigned long)_profiles.count, _probeHost ?: @"");
     [self publish];
 }
 

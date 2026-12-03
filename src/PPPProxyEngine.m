@@ -178,8 +178,19 @@ static void PPPFinishRequest(NSURLSessionTask *task, NSString *method, NSString 
         PPPLogLevel level = PPPLogLevelDebug;
 
         if (!task) {
-            outcome = PPPRequestOutcomeUnknown;
-            label = @"结果未知"; detail = @"任务已释放，无法读取结果"; level = PPPLogLevelDebug;
+            // A weak task that is already gone at the first 0.5s tick means the
+            // request finished (and X's completion-handler session released it)
+            // almost immediately. Reporting that as "unknown" made 26/53
+            // requests look lost in dev.19 when they were actually fast wins.
+            if (!longLived && seconds < 2.0) {
+                outcome = PPPRequestOutcomeFastReleased;
+                label = @"快速完成";
+                detail = @"<2s 内任务已释放（按完成计）";
+                level = PPPLogLevelDebug;
+            } else {
+                outcome = PPPRequestOutcomeUnknown;
+                label = @"结果未知"; detail = @"任务已释放，无法读取结果"; level = PPPLogLevelDebug;
+            }
         } else if (observationCap) {
             if (longLived) {
                 outcome = PPPRequestOutcomeSuccess;
@@ -330,9 +341,32 @@ static CFDictionaryRef ppp_CFNetworkCopySystemProxySettings(void) {
 
 + (void)applyProxyToConfiguration:(NSURLSessionConfiguration *)configuration {
     if (!configuration) return;
-    NSDictionary *dictionary = [PPPRuntimeConfig current].proxyDictionary;
+    PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
+    NSDictionary *dictionary = cfg.proxyDictionary;
     if (dictionary) {
         [configuration setConnectionProxyDictionary:dictionary];
+
+        // Experimental stall mitigation. When a page fires 8-10 requests at
+        // once and a few of them are slow telemetry/ad hosts, CFNetwork's
+        // ~6 connections-per-host (and the proxy's finite CONNECT tunnels)
+        // queue everything behind them. The queue drains only when the slow
+        // requests time out -> "everything suddenly completes at once".
+        // Widen the pool and cap the per-request wait so a stuck request
+        // fails fast instead of holding a slot for 20-60s.
+        if (cfg.connectionTuningEnabled) {
+            @try {
+                configuration.HTTPMaximumConnectionsPerHost = 12;
+                configuration.HTTPShouldUsePipelining = YES;
+                if (configuration.timeoutIntervalForRequest > 20.0) {
+                    configuration.timeoutIntervalForRequest = 20.0;
+                }
+                PPPLogThrottled(@"tuning-applied", 30.0, PPPLogLevelInfo, @"tune",
+                                @"卡顿缓解已应用: 每主机并发 12 · 管线化开 · 请求超时 20s");
+            } @catch (NSException *exception) {
+                PPPLogThrottled(@"tuning-failed", 30.0, PPPLogLevelWarning, @"tune",
+                                @"连接池调优失败: %@", exception.reason ?: @"unknown");
+            }
+        }
         PPPLogThrottled(@"apply-config", 10.0, PPPLogLevelDebug, @"session",
                         @"已注入 NSURLSession 代理字典: %@", dictionary);
     }

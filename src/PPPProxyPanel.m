@@ -158,6 +158,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
 @property (nonatomic, strong) UISwitch *socketSwitch;
 @property (nonatomic, strong) UISwitch *quicSwitch;
 @property (nonatomic, strong) UISwitch *videoRelaySwitch;
+@property (nonatomic, strong) UISwitch *tuningSwitch;
 @property (nonatomic, strong) UISwitch *verboseSwitch;
 @property (nonatomic, strong) UISwitch *observationSwitch;
 @property (nonatomic, strong) UIButton *saveButton;
@@ -445,11 +446,16 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
                 cell.detailTextLabel.text = @"独立于低级重定向生效";
                 self.quicSwitch = [self switchInCell:cell on:settings.blockQUIC
                                               action:@selector(quicChanged:)];
-            } else {
+            } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"视频代理转发（实验）";
                 cell.detailTextLabel.text = @"AVPlayer/AVURLAsset 改走 NSURLSession · 默认关";
                 self.videoRelaySwitch = [self switchInCell:cell on:settings.videoRelayEnabled
                                                     action:@selector(videoRelayChanged:)];
+            } else {
+                cell.textLabel.text = @"卡顿缓解（连接池调优）";
+                cell.detailTextLabel.text = @"并发 12 · 管线化 · 超时 20s · 需重启 App";
+                self.tuningSwitch = [self switchInCell:cell on:settings.connectionTuningEnabled
+                                                action:@selector(tuningChanged:)];
             }
             break;
         }
@@ -467,7 +473,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
             } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"连接统计";
                 cell.detailTextLabel.text = PPPLogDiagnosticsSummary();
-                cell.detailTextLabel.numberOfLines = 3;
+                cell.detailTextLabel.numberOfLines = 4;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
@@ -496,7 +502,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionConnection:  return 3;
         case PPPSectionAuth:        return 2;
         case PPPSectionStored:      return (NSInteger)[PPPSettings shared].profiles.count + 2;
-        case PPPSectionAdvanced:    return 3;
+        case PPPSectionAdvanced:    return 4;
         case PPPSectionDiagnostics: return 4;
         case PPPSectionCount:       return 0;
     }
@@ -533,9 +539,9 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionMaster:
             return @"代理设置仅对当前应用生效，双指长按可随时重新打开此面板。";
         case PPPSectionConnection:
-            return @"Ping 会同时 CONNECT 两个目标：固定基准 www.google.com + 上方「对照域名」。基准 10ms 而对照域名几秒甚至超时 → 代理服务端对该域名的分流/出口节点慢，不是插件注入问题。把对照域名改成当前 App 卡住的接口域名（如 api.twitter.com / video.twimg.com）再点保存，即可定位。";
+            return @"Ping 只测「到代理的 CONNECT 隧道握手」，不等于请求往返耗时，两者都快也不能证明不卡。\n⚠ 对照域名要填诊断报告「按域名排行」里失败最多 / 最慢的那个（如 grok.com、app-analytics-services.com），别填本来就快的 api.twitter.com。改完保存即触发对比。";
         case PPPSectionAdvanced:
-            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。\n\n「视频代理转发（实验）」针对 X 这类由 AVFoundation 播放视频的 App：它既不读代理字典、也不经过可 hook 的 BSD socket，视频必然直连失败。开启后把 AVURLAsset 的 http(s) 改成自定义 scheme，由本插件的 NSURLSession（已注入代理）代为加载，支持 Range 拖动与 HLS。仅对开启后新打开的视频生效；若出现播放异常，关掉此开关即可完全恢复原行为。";
+            return @"YouTube 主要使用 Cronet / QUIC 网络栈，不完全经过 NSURLSession。\n「阻断 QUIC」独立生效：拦掉 UDP/443，促使连接回退到 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名（ATYP=DOMAIN）交给代理远端解析。\n已验证组合：① SOCKS5 + 开启低级重定向 → 可看视频；② HTTP + 关闭低级重定向 → 可看视频（CFNetwork 发 CONNECT 域名:443 由代理解析）。\nSOCKS5 关闭低级重定向时，DNS 在本机解析、只把 IP 交给代理，被污染的地址会让视频失败；此时请改用 HTTP 或开启低级重定向。\n\n「视频代理转发（实验）」针对 X 这类由 AVFoundation 播放视频的 App：它既不读代理字典、也不经过可 hook 的 BSD socket，视频必然直连失败。开启后把 AVURLAsset 的 http(s) 改成自定义 scheme，由本插件的 NSURLSession（已注入代理）代为加载，支持 Range 拖动与 HLS。仅对开启后新打开的视频生效；若出现播放异常，关掉此开关即可完全恢复原行为。\n\n「卡顿缓解（连接池调优）」针对「一堆请求卡住 → 突然全通 → 换新页面又卡」：把每主机并发从 6 提到 12、开启管线化、请求超时压到 20s，让卡住的遥测/广告请求尽快失败释放隧道，不再拖住同批业务请求。默认关，仅对之后新建的 NSURLSession 生效，建议开启后重启 App 做 A/B 对比。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
                     @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。\n「深度连接观测」会记录请求最终结果（区分网络成功 / 4xx-5xx 业务错误 / -999 取消 / 结果未知）、TCP 连接是否经代理、DNS 耗时，并识别 WebSocket 长连接。\n⚠ 若出现闪退，先关闭此开关：它会同时停掉请求看门狗、连接观测、Ping 对照探测与启动诊断，只保留代理注入本身。\n点「连接统计」复制完整报告，内含「请求耗时」「本次判读」与「BSD socket 层覆盖率」结论。",
@@ -632,6 +638,16 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
                 control.on ? @"开启" : @"关闭",
                 control.on ? @"（仅对之后新打开的视频生效，请重新进入播放）"
                            : @"（恢复系统原生加载）");
+}
+
+- (void)tuningChanged:(UISwitch *)control {
+    PPPSettings *settings = [PPPSettings shared];
+    settings.connectionTuningEnabled = control.on;
+    [settings publish];
+    PPPLogWrite(PPPLogLevelInfo, @"diag", @"卡顿缓解（连接池调优）%@%@",
+                control.on ? @"开启" : @"关闭",
+                control.on ? @"（提高并发 / 缩短超时，仅对之后新建的会话生效，建议重启 App）"
+                           : @"（恢复系统默认连接池）");
 }
 
 - (void)verboseChanged:(UISwitch *)control {

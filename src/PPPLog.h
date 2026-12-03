@@ -70,7 +70,8 @@ typedef NS_ENUM(NSUInteger, PPPRequestOutcome) {
     PPPRequestOutcomeNetworkError,  // NSError other than cancellation, or 90s timeout
     PPPRequestOutcomeHTTPError,     // 4xx / 5xx: network is fine, app/server rejected it
     PPPRequestOutcomeCancelled,     // NSURLErrorCancelled (-999)
-    PPPRequestOutcomeUnknown,       // task deallocated before we could read the result
+    PPPRequestOutcomeFastReleased,  // task deallocated < 2s after resume: almost certainly a fast success
+    PPPRequestOutcomeUnknown,       // task deallocated later, result genuinely unreadable
 };
 
 /**

@@ -75,17 +75,29 @@ typedef struct {
     NSUInteger requestsFailed;
     NSUInteger requestsHTTPErrors;
     NSUInteger requestsCancelled;
+    NSUInteger requestsFastReleased;
     NSUInteger requestsUnknown;
     NSUInteger requestsOver20s;
     NSUInteger requestsTimed;       // non-long-lived results folded into the average
     double     requestTotalSeconds;
     double     requestMaxSeconds;
+
+    /* Burst / queue diagnostics: how many requests the app fires inside one
+     * second. CFNetwork allows ~6 connections per host by default, so a burst
+     * larger than that queues up — the "everything stalls then suddenly all
+     * completes" pattern the user sees when opening a new page. */
+    NSUInteger batchCurrent;
+    NSUInteger batchMax;
+    double     batchWindowStart;
 } PPPStats;
 
 static PPPStats g_stats;
 static NSMutableArray<NSString *> *g_recentFailures = nil;
 static NSMutableArray<NSString *> *g_recentObservations = nil;
 static NSMutableArray<NSString *> *g_recentRequests = nil;
+/** host -> @{ @"n": count, @"fail": network/http failures, @"sum": seconds,
+ *  @"max": seconds }. Lets the report name the domain that drags the batch. */
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *g_hostStats = nil;
 
 static const NSUInteger kMaxObservations = 14;
 static const NSUInteger kMaxRecentRequests = 12;
@@ -111,6 +123,7 @@ static void PPPEnsureStateLocked(void) {
     }
     // Older buffers may predate the request-outcome array (defensive).
     if (!g_recentRequests) g_recentRequests = [[NSMutableArray alloc] init];
+    if (!g_hostStats) g_hostStats = [[NSMutableDictionary alloc] init];
 }
 
 #pragma mark - Configuration
@@ -284,10 +297,20 @@ void PPPLogRecordProxyDictionaryRead(void) {
 #pragma mark - Request outcome accounting
 
 void PPPLogRecordRequestStarted(BOOL longLived) {
+    double now = PPPMonotonicSeconds();
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
     g_stats.requestsTracked++;
     if (longLived) g_stats.requestsLongLived++;
+    // Count how many requests the app fires inside a 1-second window. A burst
+    // much larger than CFNetwork's ~6 connections/host is what produces the
+    // "everything stalls, then suddenly all of it completes" pattern.
+    if (now - g_stats.batchWindowStart >= 1.0) {
+        g_stats.batchWindowStart = now;
+        g_stats.batchCurrent = 0;
+    }
+    g_stats.batchCurrent++;
+    if (g_stats.batchCurrent > g_stats.batchMax) g_stats.batchMax = g_stats.batchCurrent;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -297,6 +320,7 @@ static NSString *PPPOutcomeName(PPPRequestOutcome outcome) {
         case PPPRequestOutcomeNetworkError:  return @"网络失败";
         case PPPRequestOutcomeHTTPError:     return @"业务错误";
         case PPPRequestOutcomeCancelled:     return @"已取消";
+        case PPPRequestOutcomeFastReleased:  return @"快速完成";
         case PPPRequestOutcomeUnknown:       return @"结果未知";
     }
     return @"?";
@@ -320,6 +344,7 @@ void PPPLogRecordRequestFinished(NSString *host, NSString *method,
         case PPPRequestOutcomeNetworkError:  g_stats.requestsFailed++; break;
         case PPPRequestOutcomeHTTPError:     g_stats.requestsHTTPErrors++; break;
         case PPPRequestOutcomeCancelled:     g_stats.requestsCancelled++; break;
+        case PPPRequestOutcomeFastReleased:  g_stats.requestsFastReleased++; break;
         case PPPRequestOutcomeUnknown:       g_stats.requestsUnknown++; break;
     }
     // Long-lived WebSocket/stream tasks never "complete" on a useful timescale;
@@ -330,8 +355,31 @@ void PPPLogRecordRequestFinished(NSString *host, NSString *method,
         g_stats.requestTotalSeconds += seconds;
         if (seconds > g_stats.requestMaxSeconds) g_stats.requestMaxSeconds = seconds;
     }
-    [g_recentRequests insertObject:entry atIndex:0];
-    if (g_recentRequests.count > kMaxRecentRequests) [g_recentRequests removeLastObject];
+    // Per-host aggregation: names the domain that is actually dragging the
+    // batch down, instead of making the user guess from 12 raw log lines.
+    NSString *key = host.length ? host : @"?";
+    NSMutableDictionary *h = g_hostStats[key];
+    if (!h) {
+        h = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+             @0, @"n", @0, @"fail", @0, @"slow", @0.0, @"sum", @0.0, @"max", nil];
+        g_hostStats[key] = h;
+    }
+    h[@"n"] = @([(NSNumber *)h[@"n"] unsignedIntegerValue] + 1);
+    BOOL bad = (outcome == PPPRequestOutcomeNetworkError ||
+                outcome == PPPRequestOutcomeUnknown);
+    if (bad) h[@"fail"] = @([(NSNumber *)h[@"fail"] unsignedIntegerValue] + 1);
+    if (!longLived) {
+        if (seconds >= 3.0) h[@"slow"] = @([(NSNumber *)h[@"slow"] unsignedIntegerValue] + 1);
+        h[@"sum"] = @([(NSNumber *)h[@"sum"] doubleValue] + seconds);
+        if (seconds > [(NSNumber *)h[@"max"] doubleValue]) h[@"max"] = @(seconds);
+    }
+    // Fast releases are healthy noise. Keep them in the counters but NOT in
+    // the 12-slot detail list, otherwise they bury the few real failures the
+    // user needs to see (dev.19 showed 26 "unknown" lines crowding out errors).
+    if (outcome != PPPRequestOutcomeFastReleased) {
+        [g_recentRequests insertObject:entry atIndex:0];
+        if (g_recentRequests.count > kMaxRecentRequests) [g_recentRequests removeLastObject];
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -389,6 +437,7 @@ void PPPLogResetStats(void) {
     [g_recentFailures removeAllObjects];
     [g_recentObservations removeAllObjects];
     [g_recentRequests removeAllObjects];
+    [g_hostStats removeAllObjects];
     g_suppressed = 0;
     [g_throttle removeAllObjects];
     pthread_mutex_unlock(&g_lock);
@@ -409,7 +458,8 @@ NSString *PPPLogDiagnosticsSummary(void) {
     return [NSString stringWithFormat:
             @"代理握手 %lu (成功 %lu / 失败 %lu, 均 %.0fms) · UDP阻断 %lu\n"
             @"观测连接 %lu (经代理 %lu / 直连 %lu / 失败 %lu) · DNS %lu 次 · 会话 %lu · 抑制 %lu\n"
-            @"请求 %lu (网络成功 %lu / 网络失败 %lu / 业务错误 %lu / 取消 %lu / >20s %lu, 均 %.1fs, 最慢 %.1fs)",
+            @"请求 %lu (成功 %lu / 快速完成 %lu / 失败 %lu / 业务错误 %lu / 取消 %lu / >20s %lu, 均 %.1fs)\n"
+            @"批量峰值 %lu 个/秒（>6 会排队）",
             (unsigned long)s.total, (unsigned long)s.success, (unsigned long)s.failure, avg,
             (unsigned long)s.quicBlocked,
             (unsigned long)s.observed, (unsigned long)s.observedViaProxy,
@@ -417,9 +467,11 @@ NSString *PPPLogDiagnosticsSummary(void) {
             (unsigned long)s.dnsQueries,
             (unsigned long)s.sessionsCreated, (unsigned long)suppressed,
             (unsigned long)s.requestsTracked, (unsigned long)s.requestsSucceeded,
+            (unsigned long)s.requestsFastReleased,
             (unsigned long)s.requestsFailed, (unsigned long)s.requestsHTTPErrors,
             (unsigned long)s.requestsCancelled, (unsigned long)s.requestsOver20s,
-            reqAvg, s.requestMaxSeconds];
+            reqAvg,
+            (unsigned long)s.batchMax];
 }
 
 NSString *PPPLogDiagnosticsReport(void) {
@@ -430,6 +482,26 @@ NSString *PPPLogDiagnosticsReport(void) {
     NSArray *failures = [g_recentFailures copy];
     NSArray *observations = [g_recentObservations copy];
     NSArray *requests = [g_recentRequests copy];
+    // Deep-snapshot under the lock: the inner NSMutableDictionary values are
+    // shared pointers, so copying only the outer dict would still race with
+    // network-thread writers. Rank by "drag" = failures*10 + slow*3 + max.
+    NSMutableArray<NSDictionary *> *ranked = [NSMutableArray arrayWithCapacity:g_hostStats.count];
+    for (NSString *host in g_hostStats) {
+        NSDictionary *h = g_hostStats[host];
+        NSUInteger fail = [(NSNumber *)h[@"fail"] unsignedIntegerValue];
+        NSUInteger slow = [(NSNumber *)h[@"slow"] unsignedIntegerValue];
+        double max = [(NSNumber *)h[@"max"] doubleValue];
+        [ranked addObject:@{@"host": host,
+                            @"n": h[@"n"], @"fail": @(fail), @"slow": @(slow),
+                            @"sum": h[@"sum"], @"max": @(max),
+                            @"score": @(fail * 10.0 + slow * 3.0 + max)}];
+    }
+    [ranked sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double sa = [(NSNumber *)a[@"score"] doubleValue];
+        double sb = [(NSNumber *)b[@"score"] doubleValue];
+        return sa > sb ? NSOrderedAscending : (sa < sb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSArray *hostRanking = [ranked copy];
     NSUInteger buffered = g_lines.count;
     pthread_mutex_unlock(&g_lock);
 
@@ -470,19 +542,45 @@ NSString *PPPLogDiagnosticsReport(void) {
      (unsigned long)s.requestsFailed];
     [report appendFormat:@"  业务错误  %lu（HTTP 4xx/5xx，网络是通的，不计入故障）\n",
      (unsigned long)s.requestsHTTPErrors];
-    [report appendFormat:@"  主动取消  %lu（-999）· 结果未知 %lu（task 已释放）· 超过20秒 %lu\n",
-     (unsigned long)s.requestsCancelled, (unsigned long)s.requestsUnknown,
-     (unsigned long)s.requestsOver20s];
+    [report appendFormat:@"  主动取消  %lu（-999）· 快速完成 %lu（<2s 已释放）· 结果未知 %lu · 超过20秒 %lu\n",
+     (unsigned long)s.requestsCancelled, (unsigned long)s.requestsFastReleased,
+     (unsigned long)s.requestsUnknown, (unsigned long)s.requestsOver20s];
     [report appendFormat:@"耗时        平均 %.1f s / 最慢 %.1f s（长连接不计入）\n",
      reqAvg, s.requestMaxSeconds];
+    [report appendFormat:@"批量发起    1 秒内最多 %lu 个请求（CFNetwork 每主机约 6 条并发，超出会排队；\n"
+     "              这正是「一堆卡住 → 突然全通 → 新页面又卡住」的形态）\n",
+     (unsigned long)s.batchMax];
     if (s.requestsFinished > 0) {
         if (s.requestsOver20s == 0 && s.requestsFailed == 0) {
             [report appendString:@"本次判读    未发现 >20s 请求或网络失败 → 本次运行链路健康，卡顿未复现\n"];
         } else {
-            [report appendFormat:@"本次判读    发现 %lu 个 >20s 请求 / %lu 个网络失败 → 对照下方明细与代理服务端日志\n",
+            [report appendFormat:@"本次判读    发现 %lu 个 >20s 请求 / %lu 个网络失败 → 对照下方「按域名」与代理服务端日志\n",
              (unsigned long)s.requestsOver20s, (unsigned long)s.requestsFailed];
         }
     }
+    [report appendString:@"\n── 按域名排行（谁在拖慢整批；按 失败/慢/最慢耗时 加权）──\n"];
+    if (hostRanking.count == 0) {
+        [report appendString:@"  （无 —— 观测开关可能已关闭）\n"];
+    } else {
+        NSUInteger shown = MIN(hostRanking.count, (NSUInteger)10);
+        for (NSUInteger i = 0; i < shown; i++) {
+            NSDictionary *h = hostRanking[i];
+            [report appendFormat:@"  %-42@ %2lu 次 · 失败 %lu · ≥3s %lu · 累计 %.1fs · 最慢 %.1fs\n",
+             h[@"host"], (unsigned long)[(NSNumber *)h[@"n"] unsignedIntegerValue],
+             (unsigned long)[(NSNumber *)h[@"fail"] unsignedIntegerValue],
+             (unsigned long)[(NSNumber *)h[@"slow"] unsignedIntegerValue],
+             [(NSNumber *)h[@"sum"] doubleValue],
+             [(NSNumber *)h[@"max"] doubleValue]];
+        }
+        if (hostRanking.count > shown) {
+            [report appendFormat:@"  … 另有 %lu 个域名（省略）\n",
+             (unsigned long)(hostRanking.count - shown)];
+        }
+        [report appendString:@"  判读：若失败/超时集中在 firebase / googleads / 遥测类域名，\n"
+         "    它们会反复重试并占住 CONNECT 隧道，拖慢同批的业务请求；\n"
+         "    可在代理服务端把这类域名设为 REJECT/直连（不排队）来缓解。\n"];
+    }
+
     [report appendString:@"最近请求结果：\n"];
     if (requests.count == 0) {
         [report appendString:@"  （无 —— 若为空，说明 -resume 未命中或观测开关已关闭）\n"];

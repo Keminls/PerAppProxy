@@ -44,6 +44,12 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
  *  stack bypasses both connectionProxyDictionary and the BSD socket hook.
  *  Default OFF — installs no AVFoundation hooks at all when disabled. */
 @property (nonatomic, assign) BOOL videoRelayEnabled;
+/** Experimental: enlarge the NSURLSession connection pool to relieve the
+ *  "a batch of requests stalls, then all of them complete at once" pattern.
+ *  CFNetwork allows ~6 concurrent connections per host; with an HTTP CONNECT
+ *  proxy, slow/failing telemetry domains occupy tunnels and everything behind
+ *  them queues up. Default OFF — changes no behaviour unless enabled. */
+@property (nonatomic, assign) BOOL connectionTuningEnabled;
 @property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
 @property (nonatomic, assign) BOOL observationEnabled; // passive connect/DNS/request watchdog (toggle off after debugging)
 /** Second CONNECT target for the latency probe. Baseline is fixed to www.google.com.

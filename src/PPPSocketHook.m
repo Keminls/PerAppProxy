@@ -908,8 +908,8 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile, NSString *probeHost,
                                 @"差异 %lld ms，对照 %@ 明显更慢 → 优先检查代理服务端对该域名的分流规则 / 节点",
                                 diff, target]
                             : [NSString stringWithFormat:
-                                @"两者都很快（差 %lld ms）→ 代理服务端分流正常，本层未发现瓶颈；若 App 仍异常，问题在会话状态、长连接或目标服务端，而非代理握手",
-                                diff];
+                                @"两者都很快（差 %lld ms）→ 仅说明 CONNECT 隧道握手正常。Ping 不测请求往返，也不代表 %@ 不卡：请把「对照域名」改成诊断报告里失败/最慢的那个域名（如 grok.com / app-analytics-services.com）再测",
+                                diff, target];
                     }
                     PPPLogWrite(PPPLogLevelInfo, @"ping",
                                 @"对比: 基准 %@ / 对照 %@ —— %@", baseText, cmpText, verdict);
