@@ -394,7 +394,16 @@ static BOOL PPMIsPlaylist(NSString *contentType, NSString *path) {
 @property (nonatomic, strong) NSError *error;
 
 @property (nonatomic, strong) dispatch_semaphore_t done;
+/** Weak: the session owns the task for as long as it runs. Only used to stop
+ *  pulling bytes when the client has gone away. */
 @property (nonatomic, weak)   NSURLSessionTask *task;
+
+- (BOOL)sendHead;
+- (void)cancelTask;
+- (void)handleResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler;
+- (void)handleData:(NSData *)data;
+- (void)handleCompletion:(NSError *)error;
 
 @end
 
@@ -415,10 +424,15 @@ static BOOL PPMIsPlaylist(NSString *contentType, NSString *path) {
     return PPMWriteHead(self.fd, self.status, self.contentType, range, self.declaredLength);
 }
 
-- (void)URLSession:(NSURLSession *)session
-          dataTask:(NSURLSessionDataTask *)dataTask
-didReceiveResponse:(NSURLResponse *)response
- completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+- (void)cancelTask {
+    NSURLSessionTask *task = self.task;
+    if (task) [task cancel];
+}
+
+#pragma mark Stage implementations
+
+- (void)handleResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     @autoreleasepool {
         NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]]
             ? (NSHTTPURLResponse *)response : nil;
@@ -435,13 +449,11 @@ didReceiveResponse:(NSURLResponse *)response
         } else if (!self.headOnly) {
             if (![self sendHead]) self.clientGone = YES;
         }
-        completionHandler(NSURLSessionResponseAllow);
+        if (completionHandler) completionHandler(NSURLSessionResponseAllow);
     }
 }
 
-- (void)URLSession:(NSURLSession *)session
-          dataTask:(NSURLSessionDataTask *)dataTask
-    didReceiveData:(NSData *)data {
+- (void)handleData:(NSData *)data {
     if (self.clientGone || !data.length) return;
 
     if (self.playlist) {
@@ -449,7 +461,7 @@ didReceiveResponse:(NSURLResponse *)response
             // Not a playlist after all, or a hostile one. Stop buffering and
             // let the request fail honestly rather than growing without bound.
             self.clientGone = YES;
-            [dataTask cancel];
+            [self cancelTask];
             return;
         }
         [self.playlistBody appendData:data];
@@ -458,22 +470,20 @@ didReceiveResponse:(NSURLResponse *)response
 
     if (!self.headersSent && ![self sendHead]) {
         self.clientGone = YES;
-        [dataTask cancel];
+        [self cancelTask];
         return;
     }
     if (!PPMSendAll(self.fd, data.bytes, data.length)) {
         // The player closed the connection (seek, stop, next item). Stop
         // pulling bytes; no point downloading a segment nobody will read.
         self.clientGone = YES;
-        [dataTask cancel];
+        [self cancelTask];
         return;
     }
     self.bytesSent += data.length;
 }
 
-- (void)URLSession:(NSURLSession *)session
-              task:(NSURLSessionTask *)task
-didCompleteWithError:(NSError *)error {
+- (void)handleCompletion:(NSError *)error {
     @autoreleasepool {
         self.error = error;
         BOOL success = (error == nil && !self.clientGone && self.status < 400);
@@ -509,6 +519,89 @@ didCompleteWithError:(NSError *)error {
 
 @end
 
+#pragma mark - Session delegate dispatcher
+
+/*
+ * One NSURLSession, one delegate, one state object per request.
+ *
+ * NSURLSessionTask.delegate (iOS 15+) would put the state object directly on
+ * the task, but it is a newer API with less predictable behaviour, and if it
+ * silently failed to deliver callbacks every segment would sit in the 45 s
+ * timeout instead of playing. Routing through the session delegate and a task
+ * identifier table is the long-established pattern and cannot fail that way.
+ */
+@interface PPMSessionDispatcher : NSObject <NSURLSessionDataDelegate>
+@end
+
+static pthread_mutex_t g_taskLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, PPMUpstream *> *g_taskMap = nil;
+
+static void PPMRegisterTask(NSURLSessionTask *task, PPMUpstream *upstream) {
+    if (!task || !upstream) return;
+    pthread_mutex_lock(&g_taskLock);
+    if (!g_taskMap) g_taskMap = [NSMutableDictionary dictionaryWithCapacity:16];
+    // Defensive: a task whose completion never arrived would otherwise stay
+    // registered forever. Dropping everything is fine -- those transfers are
+    // long dead by then.
+    if (g_taskMap.count > 256) [g_taskMap removeAllObjects];
+    g_taskMap[@(task.taskIdentifier)] = upstream;
+    pthread_mutex_unlock(&g_taskLock);
+}
+
+static PPMUpstream *PPMUpstreamForTask(NSURLSessionTask *task) {
+    if (!task) return nil;
+    pthread_mutex_lock(&g_taskLock);
+    PPMUpstream *upstream = g_taskMap[@(task.taskIdentifier)];
+    pthread_mutex_unlock(&g_taskLock);
+    return upstream;
+}
+
+static PPMUpstream *PPMRemoveTaskFor(NSURLSessionTask *task) {
+    if (!task) return nil;
+    pthread_mutex_lock(&g_taskLock);
+    PPMUpstream *upstream = g_taskMap[@(task.taskIdentifier)];
+    if (upstream) [g_taskMap removeObjectForKey:@(task.taskIdentifier)];
+    pthread_mutex_unlock(&g_taskLock);
+    return upstream;
+}
+
+@implementation PPMSessionDispatcher
+
++ (instancetype)shared {
+    static PPMSessionDispatcher *shared = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shared = [[PPMSessionDispatcher alloc] init]; });
+    return shared;
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    PPMUpstream *upstream = PPMUpstreamForTask(dataTask);
+    if (!upstream) {
+        if (completionHandler) completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    [upstream handleResponse:response completionHandler:completionHandler];
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    PPMUpstream *upstream = PPMUpstreamForTask(dataTask);
+    if (upstream) [upstream handleData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    PPMUpstream *upstream = PPMRemoveTaskFor(task);
+    [upstream handleCompletion:error];
+}
+
+@end
+
 #pragma mark - Session
 
 static NSOperationQueue *PPMDelegateQueue(void) {
@@ -539,7 +632,7 @@ static NSURLSession *PPMSession(void) {
         config.HTTPMaximumConnectionsPerHost = 8;
         config.HTTPShouldUsePipelining = NO;
         session = [NSURLSession sessionWithConfiguration:config
-                                                delegate:nil
+                                                delegate:[PPMSessionDispatcher shared]
                                            delegateQueue:PPMDelegateQueue()];
     });
     return session;
@@ -610,11 +703,10 @@ static BOOL PPMServeOne(int fd, NSString *requestLine, NSDictionary<NSString *, 
         upstream.rangeHeader = range;
 
         NSURLSessionDataTask *task = [PPMSession() dataTaskWithRequest:request];
-        // Per-task delegate (iOS 15+): the shared session keeps its connection
-        // pool, while each request gets its own streaming callbacks. A shared
-        // session delegate would serialise every transfer through one object.
-        task.delegate = upstream;
+        // The shared session keeps its connection pool, and the dispatcher
+        // routes each task's callbacks to its own state object by identifier.
         upstream.task = task;
+        PPMRegisterTask(task, upstream);
         [task resume];
 
         long timedOut = dispatch_semaphore_wait(upstream.done,
