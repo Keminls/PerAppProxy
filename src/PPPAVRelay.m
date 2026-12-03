@@ -2,6 +2,7 @@
 #import "PPPRuntimeConfig.h"
 #import "PPPLog.h"
 #import "PPPMediaServer.h"
+#import "PPPCrashGuard.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
@@ -87,74 +88,48 @@ static NSURL *PPPAVMaybeWrap(NSURL *url, NSString *where) {
 - (instancetype)pppav_initWithURL:(NSURL *)URL
                           options:(NSDictionary<NSString *, id> *)options {
     PPPLogRecordVideoRelayHook();
-    NSURL *wrapped = PPPAVMaybeWrap(URL, @"AVURLAsset");
+    NSURL *wrapped = nil;
+    @try {
+        wrapped = PPPAVMaybeWrap(URL, @"AVURLAsset");
+    } @catch (NSException *exception) {
+        PPPLogWrite(PPPLogLevelWarning, @"video", @"改写异常（AVURLAsset init）: %@", exception);
+    }
+    // Fall back to the original URL on any failure: a video that bypasses the
+    // proxy is a bug, a video asset that fails to initialise is a crash.
     return [self pppav_initWithURL:(wrapped ?: URL) options:options];
 }
 
 + (instancetype)pppav_URLAssetWithURL:(NSURL *)URL
                               options:(NSDictionary<NSString *, id> *)options {
     PPPLogRecordVideoRelayHook();
-    NSURL *wrapped = PPPAVMaybeWrap(URL, @"+URLAssetWithURL:");
+    NSURL *wrapped = nil;
+    @try {
+        wrapped = PPPAVMaybeWrap(URL, @"+URLAssetWithURL:");
+    } @catch (NSException *exception) {
+        PPPLogWrite(PPPLogLevelWarning, @"video", @"改写异常（+URLAssetWithURL:）: %@", exception);
+    }
     return [self pppav_URLAssetWithURL:(wrapped ?: URL) options:options];
 }
 
 @end
 
-#pragma mark - Player observation
+#pragma mark - Why AVPlayerItem / AVPlayer are no longer hooked
 
-/**
- * Observation only — no behaviour change here.
+/*
+ * Earlier revisions swizzled AVPlayerItem -initWithURL: / +playerItemWithURL: /
+ * -initWithAsset:automaticallyLoadedAssetKeys: and AVPlayer's two URL
+ * initialisers. They were observation only, but they sat on the player's
+ * hottest initialisation path, and the item variant dereferenced item.asset
+ * immediately after init — reaching into the host app's own AVAsset subclass on
+ * every single item creation. That is a genuine crash surface (Swift
+ * precondition, unexpected subclass, reentrancy during init) for zero
+ * functional benefit: the player is always handed an asset or a URL that has
+ * already gone through the AVURLAsset hooks above, which is where the rewrite
+ * happens.
  *
- * These hooks answer one question the counters cannot: does the player really
- * end up with our rewritten URL? If it builds its item some other way we see
- * nothing here and the next step is a different hook point, not another guess.
- */
-static void PPPAVNotePlayerURL(NSURL *url, NSString *where) {
-    if (!PPPMediaServerIsLocalURL(url)) return;
-    PPPLogThrottled([NSString stringWithFormat:@"video-player-%@", where],
-                    2.0, PPPLogLevelInfo, @"video",
-                    @"播放器(%@)已使用本地媒体地址", where);
-}
-
-@implementation AVPlayerItem (PPPAVRelayHooks)
-
-- (instancetype)pppav_itemInitWithURL:(NSURL *)URL {
-    PPPAVNotePlayerURL(URL, @"AVPlayerItem -initWithURL:");
-    return [self pppav_itemInitWithURL:URL];
-}
-
-+ (instancetype)pppav_playerItemWithURL:(NSURL *)URL {
-    PPPAVNotePlayerURL(URL, @"AVPlayerItem +playerItemWithURL:");
-    return [self pppav_playerItemWithURL:URL];
-}
-
-- (instancetype)pppav_initWithAsset:(AVAsset *)asset
-      automaticallyLoadedAssetKeys:(NSArray<NSString *> *)keys {
-    AVPlayerItem *item = [self pppav_initWithAsset:asset
-                        automaticallyLoadedAssetKeys:keys];
-    @try {
-        if ([item.asset isKindOfClass:[AVURLAsset class]]) {
-            PPPAVNotePlayerURL(((AVURLAsset *)item.asset).URL, @"AVPlayerItem(asset)");
-        }
-    } @catch (NSException *exception) { (void)exception; }
-    return item;
-}
-
-@end
-
-@implementation AVPlayer (PPPAVRelayHooks)
-
-- (instancetype)pppav_playerInitWithURL:(NSURL *)URL {
-    PPPAVNotePlayerURL(URL, @"AVPlayer -initWithURL:");
-    return [self pppav_playerInitWithURL:URL];
-}
-
-+ (instancetype)pppav_playerWithURL:(NSURL *)URL {
-    PPPAVNotePlayerURL(URL, @"AVPlayer +playerWithURL:");
-    return [self pppav_playerWithURL:URL];
-}
-
-@end
+ * The "video relay crashes the app" reports started with this hook set, so it
+ * is gone. Fewer places where we run code inside AVFoundation's own init paths
+ * is strictly better. */
 
 #pragma mark - Install
 
@@ -202,27 +177,17 @@ static void PPPAVInstallWithRetry(int attempt) {
             return;
         }
         @try {
+            // Only the two AVURLAsset entry points. Everything else about the
+            // player is left exactly as iOS shipped it (see the note above on
+            // why the AVPlayerItem / AVPlayer hooks were removed).
             PPPAVSwizzle(urlAsset, @selector(initWithURL:options:),
                          @selector(pppav_initWithURL:options:), NO);
             PPPAVSwizzle(urlAsset, @selector(URLAssetWithURL:options:),
                          @selector(pppav_URLAssetWithURL:options:), YES);
 
-            Class item = objc_getClass("AVPlayerItem");
-            if (item) {
-                PPPAVSwizzle(item, @selector(initWithURL:),
-                             @selector(pppav_itemInitWithURL:), NO);
-                PPPAVSwizzle(item, @selector(playerItemWithURL:),
-                             @selector(pppav_playerItemWithURL:), YES);
-                PPPAVSwizzle(item, @selector(initWithAsset:automaticallyLoadedAssetKeys:),
-                             @selector(pppav_initWithAsset:automaticallyLoadedAssetKeys:), NO);
-            }
-            Class player = objc_getClass("AVPlayer");
-            if (player) {
-                PPPAVSwizzle(player, @selector(initWithURL:),
-                             @selector(pppav_playerInitWithURL:), NO);
-                PPPAVSwizzle(player, @selector(playerWithURL:),
-                             @selector(pppav_playerWithURL:), YES);
-            }
+            // If the app dies while a segment is in flight, the crash report
+            // names the URL instead of saying "video crashed".
+            PPPCrashGuardSetActivityProvider(PPPMediaServerActivity);
 
             BOOL listening = PPPMediaServerEnsureStarted();
             PPPLogWrite(PPPLogLevelInfo, @"video",

@@ -65,6 +65,7 @@ typedef struct {
 static PPPStats g_stats;
 static NSMutableArray<NSString *> *g_recentFailures = nil;
 static NSString *g_lastVideoFailure = nil;
+static NSString *g_lastCrashReport = nil;
 
 static NSString *PPPLevelName(PPPLogLevel level) {
     switch (level) {
@@ -308,6 +309,20 @@ NSString *PPPLogLastVideoFailure(void) {
     return s;
 }
 
+void PPPLogSetLastCrashReport(NSString *report) {
+    NSString *copy = [report copy];
+    pthread_mutex_lock(&g_lock);
+    g_lastCrashReport = copy;
+    pthread_mutex_unlock(&g_lock);
+}
+
+NSString *PPPLogLastCrashReport(void) {
+    pthread_mutex_lock(&g_lock);
+    NSString *s = g_lastCrashReport;
+    pthread_mutex_unlock(&g_lock);
+    return s;
+}
+
 void PPPLogResetStats(void) {
     pthread_mutex_lock(&g_lock);
     PPPEnsureStateLocked();
@@ -343,6 +358,7 @@ NSString *PPPLogDiagnosticsReport(void) {
     NSArray *failures = [g_recentFailures copy];
     NSUInteger buffered = g_lines.count;
     NSString *lastVideoFailure = [g_lastVideoFailure copy];
+    NSString *lastCrash = [g_lastCrashReport copy];
     pthread_mutex_unlock(&g_lock);
 
     double avg = s.timed ? (s.totalMs / (double)s.timed) : 0;
@@ -362,6 +378,21 @@ NSString *PPPLogDiagnosticsReport(void) {
         [report appendString:@"  （无）\n"];
     } else {
         for (NSString *line in failures) [report appendFormat:@"  %@\n", line];
+    }
+
+    // A crash from the previous launch is the single most useful fact when the
+    // symptom is "it crashes sometimes": it names the signal and the stack.
+    if (lastCrash.length) {
+        NSArray<NSString *> *crashLines = [lastCrash componentsSeparatedByString:@"\n"];
+        NSUInteger shown = MIN(crashLines.count, (NSUInteger)20);
+        [report appendString:@"\n── 上次运行崩溃 ──\n"];
+        for (NSUInteger i = 0; i < shown; i++) {
+            [report appendFormat:@"  %@\n", crashLines[i]];
+        }
+        if (crashLines.count > shown) {
+            [report appendFormat:@"  …（共 %lu 行，完整内容见 [crash] 日志行）\n",
+             (unsigned long)crashLines.count];
+        }
     }
 
     [report appendString:@"\n── 视频转发（AVFoundation）──\n"];

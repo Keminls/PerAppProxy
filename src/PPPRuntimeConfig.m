@@ -174,8 +174,11 @@ static BOOL g_lastPublishChanged = NO;
                 fresh.videoRelayEnabled ? @"开" : @"关");
     if (fresh.enabled && fresh.proxyType == PPPProxyTypeSOCKS5 &&
         !fresh.socketHookEnabled) {
-        PPPLogWrite(PPPLogLevelWarning, @"cfg",
-                    @"SOCKS5 未启用低级重定向：连接由 CFNetwork 的 SOCKSEnable 处理，DNS 在本机解析（不以 ATYP=DOMAIN 交给代理远端），Cronet/QUIC 请求也不受代理字典约束。若页面或视频打不开，请开启「低级 Socket 重定向」或改用 HTTP 代理类型。");
+        // Informational, not a warning: measured on iOS 16.6.1 the proxy
+        // dictionary alone carries pages and, with the video relay, video.
+        // Making this a [W] sent people to enable the socket hook for nothing.
+        PPPLogWrite(PPPLogLevelInfo, @"cfg",
+                    @"SOCKS5 未启用低级重定向：连接由 CFNetwork 的 SOCKSEnable 处理，DNS 在本机解析。实测多数场景（含视频）无需开启，仅页面打不开时再尝试「低级 Socket 重定向」或改用 HTTP 代理类型。");
     }
     if (changed) {
         PPPLogWrite(PPPLogLevelWarning, @"cfg",

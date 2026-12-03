@@ -394,7 +394,51 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 
 ---
 
-## 12. 合规与免责
+## 12. 稳定性：三项开关只需要开一项
+
+设备实测（iPhone 12 / iOS 16.6.1 / X，SOCKS5）：
+
+| 开关 | 是否需要 | 说明 |
+|---|---|---|
+| 视频代理转发 | **只需要这一项** | 页面与视频同时可用 |
+| 低级 Socket 重定向 | 不需要 | 开着只是多一层 `connect()` hook，多一类崩溃面 |
+| 阻断 QUIC (UDP/443) | 不需要 | 关着也能正常取流 |
+
+早期版本把「页面打不开」归因于后两项没开，那是错的 —— 真正的原因是 X 登录过期导致接口 400 与重试风暴。现在的面板与日志文案已经按这个结论改写，不再把「没开低级重定向」打成 `[W]`。
+
+### 12.1 dev.24 为什么「视频通了但容易闪退」
+
+dev.24 第一次让视频真正走通（`取数 67 · 回填成功 65`），代价是引入了一个**高频、多线程、大内存**的新组件。四个问题叠在一起：
+
+| 问题 | 后果 |
+|---|---|
+| 每个客户端连接一个 detached pthread，上限 24 | 线程数与内存峰值随并发线性上升 |
+| 上游响应整包读进 `NSData` 再发 | 长视频会话的内存占用不可控，被 jetsam 杀掉（对用户就是「闪退」） |
+| HEAD 探测被改成完整 GET | 每个探测请求都可能拉一整个文件进内存 |
+| hook 了 `AVPlayerItem -initWithAsset:automaticallyLoadedAssetKeys:`，并在 init 后访问 `item.asset` | 在播放器最热的初始化路径上触碰 App 自己的 `AVAsset` 子类；Swift 的 `precondition`/`fatalError` 抛的是 SIGTRAP/SIGILL，`@try` 抓不到 |
+
+### 12.2 dev.25 的处置
+
+- **只 hook `AVURLAsset` 的两个 URL 入口**。`AVPlayerItem` / `AVPlayer` 的观测 hook 全部移除：它们对功能没有贡献（改写发生在 asset 创建时），却是唯一会插进播放器 init 路径的代码。
+- **并发 24 → 8，并改为排队**。超出并发的连接不再回 `503`（那会让播放器把分片当失败），而是在 accept 侧等信号量，内核 backlog 接住它们。上限与上游 `NSURLSession` 的 per-host 8 对齐。
+- **单次响应体硬上限 32 MiB**。上游忽略 `Range`、开始回整个文件时直接 `502` 并记录，而不是把文件读进堆里。
+- **HEAD 走真 HEAD**，用上游的 `Content-Length` 回答，不再为探测下载整个文件。
+- **客户端线程整体 `@try/@catch`**。ObjC 异常逃出 pthread 会直接终止进程，之前这条路径完全没有保护。
+- **失败即回退原 URL**：改写环节任何异常都退回原始地址，宁可这条视频不走代理，也不让 asset 初始化失败。
+
+### 12.3 闪退怎么定位
+
+dev.25 起会记录**上一次运行是怎么死的**：
+
+- `NSSetUncaughtExceptionHandler` 捕获未捕获的 ObjC 异常；
+- `SIGABRT / SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGTRAP` 各装一个 handler（Swift 的 `fatalError`、强制解包崩溃落在 SIGTRAP/SIGILL）；
+- 写到 `tmp/ppp_last_crash.txt`，内容包含信号名、崩溃时正在服务的媒体请求、以及 backtrace；写完后恢复默认处理并 `raise`，所以系统自己的崩溃日志仍然会生成。
+
+下次启动时，这段内容会出现在 `[crash]` 日志行和「连接统计」的「上次运行崩溃」一段里。看到 `SIGKILL` 之外没有记录、且崩溃发生在播放一段时间之后，基本就是内存（jetsam）而不是代码 bug。
+
+---
+
+## 13. 合规与免责
 
 - 本项目仅用于在**你自己合法取得的设备与应用**上做开发调试、网络配置研究。
 - **不提供、不托管、不分发**任何已解密 IPA、受版权保护的应用二进制或签名材料。
@@ -404,6 +448,6 @@ workflow 用 `macos-15`，会 `xcode-select` 到最新 Xcode、`brew install ldi
 
 ---
 
-## 13. License
+## 14. License
 
 MIT（见 `LICENSE`）。`src/fishhook.*` 来自 Facebook fishhook，BSD 3-Clause，已改函数前缀以避免符号冲突。

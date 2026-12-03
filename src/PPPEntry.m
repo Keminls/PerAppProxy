@@ -2,6 +2,7 @@
 #import "PPPSocketHook.h"
 #import "PPPGestureTrigger.h"
 #import "PPPAVRelay.h"
+#import "PPPCrashGuard.h"
 #import "PPPSettings.h"
 #import "PPPRuntimeConfig.h"
 #import "PPPLog.h"
@@ -21,6 +22,11 @@
 __attribute__((constructor))
 static void PPPInitialize(void) {
     @autoreleasepool {
+        // Install first. Everything past this point can be killed by the system
+        // (jetsam), by a Swift assertion (SIGTRAP/SIGILL) or by an escaped ObjC
+        // exception; without this the next launch has no idea which it was.
+        PPPCrashGuardInstall();
+
         // An uncaught ObjC exception before main() aborts the host app with no
         // useful trace. Swallow it and log instead: a partially-initialised
         // tweak must never be the reason an app "crashes on launch".

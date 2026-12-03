@@ -429,7 +429,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
                                               action:@selector(quicChanged:)];
             } else {
                 cell.textLabel.text = @"视频代理转发（实验）";
-                cell.detailTextLabel.text = @"本地环回服务 · 仅视频 CDN · 播放器不走 NSURLSession";
+                cell.detailTextLabel.text = @"只开这一项即可 · 本地环回服务 · 仅视频 CDN";
                 self.videoSwitch = [self switchInCell:cell on:settings.videoRelayEnabled
                                                action:@selector(videoChanged:)];
             }
@@ -510,7 +510,7 @@ static void PPPSafePresentActionSheet(UIViewController *presenter,
         case PPPSectionMaster:
             return @"代理设置仅对当前应用生效，双指长按可随时重新打开此面板。";
         case PPPSectionAdvanced:
-            return @"「视频代理转发」单独解决视频：AVPlayer / AVURLAsset 用自己的网络栈加载媒体，代理字典对它无效，所以页面正常而视频永远转圈。\n实现方式：插件在本进程内监听 127.0.0.1 的一个随机端口，只把视频 CDN 与 .m3u8/.mp4 等视频资源改写成 http://127.0.0.1:<端口>/v/…，播放器用普通 HTTP 取流，字节由插件通过带代理的 NSURLSession 转发；m3u8 里的分片与 key 也会一并改写。其它资源一概不动。\n开启后请播放一个视频，再看「连接统计」的「视频转发」一段：改写 N · 本地服务 N · 取数 N。取数 0 表示播放器没有用改写后的地址加载（只是拿 asset 做探测），取数 >0 且失败 >0 则看「最后一次失败」。\n「阻断 QUIC」独立生效：拦掉 UDP/443 促使连接回退 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发，并把本机 DNS 结果反查为域名交给代理远端解析。\nSOCKS5 若不开启低级重定向，连接由 CFNetwork 的 SOCKSEnable 处理：DNS 在本机解析、域名不会交给代理 —— 此时请改用 HTTP 代理类型，或开启低级重定向。";
+            return @"实测结论：三项里**只需要开「视频代理转发」**。上面两项（低级 Socket 重定向、阻断 QUIC）都不是必需的，关着反而少一层 hook、少一类崩溃风险。\n「视频代理转发」单独解决视频：AVPlayer / AVURLAsset 用自己的网络栈加载媒体，代理字典对它无效，所以页面正常而视频永远转圈。\n实现方式：插件在本进程内监听 127.0.0.1 的一个随机端口，只把视频 CDN 与 .m3u8/.mp4 等视频资源改写成 http://127.0.0.1:<端口>/v/…，播放器用普通 HTTP 取流，字节由插件通过带代理的 NSURLSession 转发；m3u8 里的分片与 key 也会一并改写。其它资源一概不动。\n开启后播放一个视频，再看「连接统计」的「视频转发」一段：改写 N · 本地服务 N · 取数 N。若 App 意外退出，下次启动的「连接统计」里会有「上次运行崩溃」一段，写明信号名与调用栈。\n「阻断 QUIC」独立生效：拦掉 UDP/443 促使连接回退 TCP。「低级 Socket 重定向」才接管 TCP 连接并以 SOCKS5 / HTTP CONNECT 转发。\nSOCKS5 不开低级重定向时，连接由 CFNetwork 的 SOCKSEnable 处理（DNS 在本机解析）。页面或视频打不开时再尝试开启，通常不需要。";
         case PPPSectionDiagnostics:
             return [NSString stringWithFormat:
                     @"PerAppProxy v%@\n日志同时输出到设备控制台（过滤 [PerAppProxy]）。视频无法播放时打开「详细日志」，在「查看运行日志」里检查 SOCKS5 错误码 / HTTP 状态码与失败原因。",

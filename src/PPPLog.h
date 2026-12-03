@@ -64,6 +64,12 @@ FOUNDATION_EXPORT void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, 
 FOUNDATION_EXPORT void PPPLogRecordBlockedQUIC(NSString *endpoint);
 FOUNDATION_EXPORT void PPPLogResetStats(void);
 
+/** Crash recorded during the previous launch (set once at startup by the crash
+ *  guard). Shown in the report so "it crashes sometimes" becomes a signal name
+ *  and a backtrace instead of a guess. */
+FOUNDATION_EXPORT void PPPLogSetLastCrashReport(NSString * _Nullable report);
+FOUNDATION_EXPORT NSString * _Nullable PPPLogLastCrashReport(void);
+
 /** Single-line summary for the settings cell. */
 FOUNDATION_EXPORT NSString *PPPLogDiagnosticsSummary(void);
 /** Full multi-line report for copy / share. */

@@ -26,6 +26,12 @@ FOUNDATION_EXPORT NSURL * _Nullable PPPMediaServerWrapURL(NSURL *origin);
 /** YES when the URL points at this server (used to avoid double wrapping). */
 FOUNDATION_EXPORT BOOL PPPMediaServerIsLocalURL(NSURL *url);
 
+/** The request currently being served, as a plain C string.
+ *
+ *  Read by the crash guard from a signal handler, so it must never allocate,
+ *  take a lock, or touch Foundation. */
+FOUNDATION_EXPORT const char *PPPMediaServerActivity(void);
+
 NS_ASSUME_NONNULL_END
 
 #endif /* PPPMediaServer_h */

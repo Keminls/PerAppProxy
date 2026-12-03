@@ -13,9 +13,18 @@
 
 #pragma mark - Tunables
 
-/** Hard cap on simultaneous client sockets. AVFoundation opens a handful of
- *  parallel segment connections; anything beyond this is a runaway. */
-static const int kPPMMaxClients = 24;
+/** Simultaneous client sockets actually being served.
+ *
+ *  This used to be 24, one detached pthread each, every one of them blocking
+ *  on an upstream fetch while holding a whole response body in memory. Peak
+ *  memory therefore scaled with the cap, which is how a long video session
+ *  ended in a jetsam kill (indistinguishable from a crash for the user).
+ *
+ *  8 matches the per-host connection limit of the upstream session, so extra
+ *  connections only queue inside NSURLSession anyway. Connections beyond the
+ *  cap now WAIT on a semaphore instead of getting a 503: the loopback backlog
+ *  holds them, so the player sees a slow start rather than a failed segment. */
+static const int kPPMMaxClients = 8;
 
 /** Header block limit. AVFoundation sends tiny headers. */
 static const size_t kPPMMaxHeader = 16 * 1024;
@@ -26,12 +35,33 @@ static const int kPPMMaxRequestsPerConn = 200;
 /** Upstream budget for one segment / playlist. */
 static const int64_t kPPMSemaphoreTimeout = 45LL * NSEC_PER_SEC;
 
+/** Refuse to buffer more than this for a single response. A HLS segment is a
+ *  few hundred KB; anything approaching this ceiling is an origin that ignored
+ *  Range and started streaming a whole file into our heap. */
+static const NSUInteger kPPMMaxBodyBytes = 32 * 1024 * 1024;
+
 #pragma mark - State
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_listenFD = -1;
 static uint16_t g_port = 0;
-static volatile int g_clients = 0;
+/** Admission control: at most kPPMMaxClients threads inside PPMClientThread. */
+static dispatch_semaphore_t g_slots = NULL;
+
+/** Last request being served, for the crash report. Written without a lock
+ *  (strlcpy is bounded) and read from the signal handler, which must not
+ *  allocate or take locks. A torn read only costs us a garbled hint. */
+static char g_activity[192];
+
+static void PPMSetActivity(const char *text) {
+    if (!text) return;
+    strlcpy(g_activity, text, sizeof(g_activity));
+}
+
+/** Called by the crash guard from the signal handler. */
+const char *PPPMediaServerActivity(void) {
+    return g_activity;
+}
 
 #pragma mark - Small helpers
 
@@ -101,14 +131,18 @@ static NSString *PPMReasonForStatus(NSInteger status) {
     }
 }
 
+/** declaredLength < 0 means "use body.length". A HEAD answer needs the real
+ *  length even though there is no body to send. */
 static BOOL PPMSendResponse(int fd, NSInteger status, NSString *contentType,
                             NSString *contentRange, NSData *body,
+                            long long declaredLength,
                             BOOL keepAlive, BOOL headOnly) {
+    long long length = declaredLength >= 0 ? declaredLength : (long long)body.length;
     NSMutableString *head = [NSMutableString stringWithCapacity:256];
     [head appendFormat:@"HTTP/1.1 %ld %@\r\n", (long)status, PPMReasonForStatus(status)];
     [head appendFormat:@"Content-Type: %@\r\n",
         contentType.length ? contentType : @"application/octet-stream"];
-    [head appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+    [head appendFormat:@"Content-Length: %lld\r\n", length];
     [head appendString:@"Accept-Ranges: bytes\r\n"];
     if (contentRange.length) [head appendFormat:@"Content-Range: %@\r\n", contentRange];
     // Never let AVFoundation serve media out of a cache we do not control.
@@ -129,6 +163,8 @@ static BOOL PPMSendResponse(int fd, NSInteger status, NSString *contentType,
 @property (nonatomic, copy)   NSString *contentRange;
 @property (nonatomic, strong) NSData   *body;
 @property (nonatomic, copy)   NSString *error;
+/** Upstream Content-Length, -1 when absent. Needed to answer HEAD honestly. */
+@property (nonatomic, assign) long long expectedLength;
 @end
 
 @implementation PPMFetchResult
@@ -156,6 +192,7 @@ static NSURLSession *PPMSession(void) {
 
 static PPMFetchResult *PPMFetch(NSURL *url, NSString *range, BOOL headOnly) {
     PPMFetchResult *result = [[PPMFetchResult alloc] init];
+    result.expectedLength = -1;
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block NSData *body = nil;
     __block NSURLResponse *response = nil;
@@ -198,6 +235,20 @@ static PPMFetchResult *PPMFetch(NSURL *url, NSString *range, BOOL headOnly) {
     result.contentType   = PPMHeaderValue(http, @"Content-Type");
     result.contentRange  = PPMHeaderValue(http, @"Content-Range");
     result.body          = body ?: [NSData data];
+
+    long long declared = [PPMHeaderValue(http, @"Content-Length") longLongValue];
+    if (declared > 0) result.expectedLength = declared;
+
+    // An origin that ignores Range answers 200 and starts streaming the whole
+    // file. Buffering that into one NSData is what turned a long video session
+    // into a memory kill, so refuse instead of holding it.
+    if (result.body.length > kPPMMaxBodyBytes) {
+        NSUInteger oversize = result.body.length;
+        result.status = 502;
+        result.body = [NSData data];
+        result.error = [NSString stringWithFormat:@"响应体 %lu B 超过上限 %lu B（上游忽略了 Range）",
+                        (unsigned long)oversize, (unsigned long)kPPMMaxBodyBytes];
+    }
     return result;
 }
 
@@ -340,14 +391,14 @@ static NSURL *PPMOriginURLFromTarget(NSString *target) {
 static BOOL PPMServeOne(int fd, NSString *requestLine, NSDictionary<NSString *, NSString *> *headers) {
     NSArray<NSString *> *parts = [requestLine componentsSeparatedByString:@" "];
     if (parts.count < 2) {
-        PPMSendResponse(fd, 400, @"text/plain", nil, nil, NO, NO);
+        PPMSendResponse(fd, 400, @"text/plain", nil, nil, 0, NO, NO);
         return NO;
     }
     NSString *method = parts[0].uppercaseString;
     NSString *target = parts[1];
     BOOL headOnly = [method isEqualToString:@"HEAD"];
     if (!headOnly && ![method isEqualToString:@"GET"]) {
-        PPMSendResponse(fd, 405, @"text/plain", nil, nil, NO, NO);
+        PPMSendResponse(fd, 405, @"text/plain", nil, nil, 0, NO, NO);
         return NO;
     }
 
@@ -355,25 +406,33 @@ static BOOL PPMServeOne(int fd, NSString *requestLine, NSDictionary<NSString *, 
     //
     // Keep-alive would leave a client thread parked in recv() until its idle
     // timeout, and AVFoundation opens several connections per segment; a
-    // handful of plays would then exhaust the client cap and start handing
-    // out 503s. On loopback a fresh TCP connection costs microseconds, so
-    // closing is both cheaper and immune to that failure mode.
+    // handful of plays would then exhaust the client cap. On loopback a fresh
+    // TCP connection costs microseconds, so closing is both cheaper and immune
+    // to that failure mode.
     BOOL keepAlive = NO;
 
     NSURL *origin = PPMOriginURLFromTarget(target);
     if (!origin) {
-        PPMSendResponse(fd, 400, @"text/plain", nil, nil, NO, NO);
+        PPMSendResponse(fd, 400, @"text/plain", nil, nil, 0, NO, NO);
         return NO;
     }
 
     PPPLogRecordVideoRelayServe();
 
     NSString *range = headers[@"range"];
+
+    // Recorded for the crash report: if the app dies while we are serving a
+    // segment, the next launch names the exact URL instead of "video crashed".
+    NSString *activity = [NSString stringWithFormat:@"%@ %@%@%@",
+                          method, origin.host ?: @"?", origin.path ?: @"",
+                          range.length ? [@" " stringByAppendingString:range] : @""];
+    PPMSetActivity(activity.UTF8String);
+
     @autoreleasepool {
-        // HEAD is answered by a real GET: the player then sees an honest
-        // Content-Length instead of a zero, and AVFoundation hardly ever
-        // issues HEAD for media anyway.
-        PPMFetchResult *result = PPMFetch(origin, range, NO);
+        // HEAD is answered by a real HEAD upstream. It used to be turned into a
+        // full GET "to report an honest Content-Length", which meant every probe
+        // pulled an entire file into memory.
+        PPMFetchResult *result = PPMFetch(origin, range, headOnly);
         NSString *hostPath = [NSString stringWithFormat:@"%@%@",
                               origin.host ?: @"?", origin.path ?: @""];
 
@@ -384,7 +443,7 @@ static BOOL PPMServeOne(int fd, NSString *requestLine, NSDictionary<NSString *, 
                             @"本地服务取流失败 %@ · %@", hostPath, result.error);
             NSString *text = [result.error dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
             return PPMSendResponse(fd, result.status ?: 502, @"text/plain", nil, text,
-                                   keepAlive, headOnly) && keepAlive;
+                                   (long long)text.length, keepAlive, headOnly) && keepAlive;
         }
 
         NSInteger status = result.status;
@@ -398,7 +457,8 @@ static BOOL PPMServeOne(int fd, NSString *requestLine, NSDictionary<NSString *, 
             PPPLogThrottled([NSString stringWithFormat:@"video-serve-http-%@", origin.host ?: @""],
                             2.0, PPPLogLevelWarning, @"video",
                             @"本地服务上游返回 %@ · HTTP %ld", hostPath, (long)status);
-            BOOL alive = PPMSendResponse(fd, status, contentType, nil, body, keepAlive, headOnly);
+            BOOL alive = PPMSendResponse(fd, status, contentType, nil, body, -1,
+                                         keepAlive, headOnly);
             return alive && keepAlive;
         }
 
@@ -433,73 +493,88 @@ static BOOL PPMServeOne(int fd, NSString *requestLine, NSDictionary<NSString *, 
                         @"本地服务 %@ %@ · HTTP %ld · %lu B", method, hostPath,
                         (long)status, (unsigned long)body.length);
 
-        BOOL alive = PPMSendResponse(fd, status, contentType, contentRange, body, keepAlive, headOnly);
+        BOOL alive = PPMSendResponse(fd, status, contentType, contentRange, body,
+                                     headOnly ? result.expectedLength : -1,
+                                     keepAlive, headOnly);
         return alive && keepAlive;
     }
 }
 
 static void *PPMClientThread(void *argument) {
     int fd = (int)(intptr_t)argument;
+    char *buffer = NULL;
+
+    // An ObjC exception escaping a pthread does not unwind: it terminates the
+    // process. Everything that touches Foundation on this thread is therefore
+    // inside @try; a failure here costs one playback, not the whole app.
     @autoreleasepool {
-        struct timeval timeout = { 30, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        @try {
+            struct timeval timeout = { 30, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
-        char *buffer = malloc(kPPMMaxHeader + 1);
-        if (buffer) {
-            for (int served = 0; served < kPPMMaxRequestsPerConn; served++) {
-                size_t used = 0;
-                BOOL complete = NO;
-                while (used < kPPMMaxHeader) {
-                    ssize_t n = recv(fd, buffer + used, kPPMMaxHeader - used, 0);
-                    if (n <= 0) break;
-                    used += (size_t)n;
-                    buffer[used] = '\0';
-                    if (strstr(buffer, "\r\n\r\n")) { complete = YES; break; }
-                }
-                if (!complete) break;
-
-                @autoreleasepool {
-                    NSString *head = [[NSString alloc] initWithBytes:buffer length:used
-                                                            encoding:NSUTF8StringEncoding];
-                    if (!head) head = [[NSString alloc] initWithBytes:buffer length:used
-                                                             encoding:NSISOLatin1StringEncoding];
-                    NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
-                    if (lines.count == 0) break;
-                    NSString *requestLine = lines.firstObject;
-                    NSMutableDictionary<NSString *, NSString *> *headers =
-                        [NSMutableDictionary dictionaryWithCapacity:8];
-                    for (NSUInteger i = 1; i < lines.count; i++) {
-                        NSString *line = lines[i];
-                        if (!line.length) break;
-                        NSRange colon = [line rangeOfString:@":"];
-                        if (colon.location == NSNotFound) continue;
-                        NSString *name = [[line substringToIndex:colon.location] lowercaseString];
-                        NSString *value = [[line substringFromIndex:colon.location + 1]
-                            stringByTrimmingCharactersInSet:
-                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                        if (name.length) headers[name] = value ?: @"";
+            buffer = malloc(kPPMMaxHeader + 1);
+            if (buffer) {
+                for (int served = 0; served < kPPMMaxRequestsPerConn; served++) {
+                    size_t used = 0;
+                    BOOL complete = NO;
+                    while (used < kPPMMaxHeader) {
+                        ssize_t n = recv(fd, buffer + used, kPPMMaxHeader - used, 0);
+                        if (n <= 0) break;
+                        used += (size_t)n;
+                        buffer[used] = '\0';
+                        if (strstr(buffer, "\r\n\r\n")) { complete = YES; break; }
                     }
+                    if (!complete) break;
 
-                    NSArray<NSString *> *requestParts = [requestLine componentsSeparatedByString:@" "];
-                    if (requestParts.count >= 3 &&
-                        [requestParts[2] hasPrefix:@"HTTP/1.0"] &&
-                        !headers[@"connection"]) {
-                        headers[@"connection"] = @"close";
+                    @autoreleasepool {
+                        NSString *head = [[NSString alloc] initWithBytes:buffer length:used
+                                                                encoding:NSUTF8StringEncoding];
+                        if (!head) head = [[NSString alloc] initWithBytes:buffer length:used
+                                                                 encoding:NSISOLatin1StringEncoding];
+                        NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
+                        if (lines.count == 0) break;
+                        NSString *requestLine = lines.firstObject;
+                        NSMutableDictionary<NSString *, NSString *> *headers =
+                            [NSMutableDictionary dictionaryWithCapacity:8];
+                        for (NSUInteger i = 1; i < lines.count; i++) {
+                            NSString *line = lines[i];
+                            if (!line.length) break;
+                            NSRange colon = [line rangeOfString:@":"];
+                            if (colon.location == NSNotFound) continue;
+                            NSString *name = [[line substringToIndex:colon.location] lowercaseString];
+                            NSString *value = [[line substringFromIndex:colon.location + 1]
+                                stringByTrimmingCharactersInSet:
+                                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                            if (name.length) headers[name] = value ?: @"";
+                        }
+
+                        NSArray<NSString *> *requestParts = [requestLine componentsSeparatedByString:@" "];
+                        if (requestParts.count >= 3 &&
+                            [requestParts[2] hasPrefix:@"HTTP/1.0"] &&
+                            !headers[@"connection"]) {
+                            headers[@"connection"] = @"close";
+                        }
+
+                        BOOL keepAlive = PPMServeOne(fd, requestLine, headers);
+                        if (!keepAlive) break;
                     }
-
-                    BOOL keepAlive = PPMServeOne(fd, requestLine, headers);
-                    if (!keepAlive) break;
                 }
             }
-            free(buffer);
+        } @catch (NSException *exception) {
+            PPPLogWrite(PPPLogLevelWarning, @"video", @"本地服务连接异常: %@", exception);
         }
+
+        if (buffer) free(buffer);
         shutdown(fd, SHUT_RDWR);
         close(fd);
-        __sync_sub_and_fetch(&g_clients, 1);
     }
+
+    // Release the admission slot only after the socket is gone, so the cap
+    // really bounds live threads rather than just open requests.
+    if (g_slots) dispatch_semaphore_signal(g_slots);
     return NULL;
 }
 
@@ -513,19 +588,17 @@ static void *PPMAcceptLoop(void *argument) {
                 usleep(50 * 1000);
                 continue;
             }
-            if (__sync_add_and_fetch(&g_clients, 1) > kPPMMaxClients) {
-                __sync_sub_and_fetch(&g_clients, 1);
-                const char *busy =
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                (void)!write(fd, busy, strlen(busy));
-                close(fd);
-                continue;
-            }
+            // Admission control. Rejecting with 503 (the old behaviour) makes
+            // the player treat a segment as failed; queueing only delays the
+            // read. While we block here the kernel backlog holds the pending
+            // connections.
+            if (g_slots) dispatch_semaphore_wait(g_slots, DISPATCH_TIME_FOREVER);
+
             pthread_t thread;
             if (pthread_create(&thread, NULL, PPMClientThread, (void *)(intptr_t)fd) == 0) {
                 pthread_detach(thread);
             } else {
-                __sync_sub_and_fetch(&g_clients, 1);
+                if (g_slots) dispatch_semaphore_signal(g_slots);
                 close(fd);
             }
         }
@@ -556,6 +629,7 @@ BOOL PPPMediaServerEnsureStarted(void) {
         pthread_mutex_unlock(&g_lock);
         return YES;
     }
+    if (!g_slots) g_slots = dispatch_semaphore_create(kPPMMaxClients);
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
