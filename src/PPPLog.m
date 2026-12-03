@@ -365,7 +365,7 @@ NSString *PPPLogDiagnosticsReport(void) {
     }
 
     [report appendString:@"\n── 视频转发（AVFoundation）──\n"];
-    [report appendFormat:@"命中 %lu · 改写 %lu · 接管 %lu(失败 %lu) · 取数 %lu\n",
+    [report appendFormat:@"命中 %lu · 改写 %lu · 本地服务 %lu(失败 %lu) · 取数 %lu\n",
      (unsigned long)s.videoHooks, (unsigned long)s.videoRewrites,
      (unsigned long)s.videoAttach, (unsigned long)s.videoAttachFailed,
      (unsigned long)s.videoServe];
@@ -381,25 +381,27 @@ NSString *PPPLogDiagnosticsReport(void) {
          @"  转发开关只在播放视频时才会产生命中；请打开一个视频后再导出本报告。\n"];
     } else if (s.videoRewrites == 0) {
         [report appendString:
-         @"判读：命中了 AVURLAsset 但未改写 —— 该资源域名不在视频 CDN 白名单内。\n"
-         @"  dev.22 起只改写 video.twimg.com / googlevideo 等视频 CDN 与\n"
-         @"  .m3u8/.mp4/.m4s/.ts 等视频后缀，避免影响其它 AVURLAsset 引发闪退。\n"];
-    } else if (s.videoAttachFailed > 0 && s.videoAttach == 0) {
+         @"判读：命中了 AVURLAsset 但未改写 —— 该资源域名不在视频 CDN 白名单内，\n"
+         @"  或本地服务启动失败（看 [video] 行）。白名单只放 video.twimg.com /\n"
+         @"  googlevideo 等视频 CDN 与 .m3u8/.mp4/.m4s 等后缀，避免影响其它资源。\n"];
+    } else if (s.videoAttach == 0) {
         [report appendString:
-         @"判读：改写成功但 delegate 挂不上 —— AVFoundation 没把这次赋值当回事。\n"
-         @"  这是接管层的问题，不是网络问题。\n"];
+         @"判读：本地媒体服务没起来（bind/listen 失败）—— 转发不会生效。\n"];
     } else if (s.videoServe == 0) {
         [report appendString:
-         @"判读：改写成功、delegate 也挂上了，但播放器从不来取数据（取数 0）。\n"
-         @"  说明 AVFoundation 根本没把这个资源交给 resource loader：\n"
-         @"  多半是播放器用别的实例/入口加载媒体，或该 URL 被它自己重新解析过。\n"
-         @"  这是 dev.23 重点排查的方向。\n"];
+         @"判读：已改写成本地 127.0.0.1 地址，但本地服务一次请求都没收到。\n"
+         @"  说明播放器没有用这个 asset 去加载媒体（只是拿它做探测后丢弃），\n"
+         @"  或系统 ATS 拦截了 http://127.0.0.1（日志里会出现 -1022）。\n"];
     } else if (s.videoOK == 0) {
-        [report appendString:@"判读：播放器来取数了但从未回填成功，看上方失败原因与 [video] 日志。\n"];
+        [report appendString:
+         @"判读：本地服务收到请求但全部取流失败，看「最后一次失败」——\n"
+         @"  多为代理到视频 CDN 的链路问题（403 / 超时 / 代理不通）。\n"];
     } else if (s.videoFails > 0) {
-        [report appendString:@"判读：部分分片回填失败，播放可能中断；对照上方失败原因。\n"];
+        [report appendString:@"判读：部分分片取流失败，播放可能中断；对照上方失败原因。\n"];
     } else {
-        [report appendString:@"判读：转发链路全通（改写 → 取数 → 回填成功）。画面仍不出则不是网络问题。\n"];
+        [report appendString:
+         @"判读：转发链路全通（改写 → 本地服务取数 → 成功回填）。\n"
+         @"  画面仍不出则不是网络问题（编码 / DRM）。\n"];
     }
     return report;
 }

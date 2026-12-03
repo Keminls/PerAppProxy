@@ -35,16 +35,15 @@ FOUNDATION_EXPORT void PPPLogThrottled(NSString *key, NSTimeInterval minInterval
 #pragma mark - Video relay accounting
 
 /** AVFoundation loads media through its own network stack, so the injected
- *  NSURLSession proxy dictionary does not apply to it. The relay rewrites the
- *  media URL to a custom scheme and fetches the bytes through our proxied
- *  session instead. Four counters make the report state exactly where that
- *  chain breaks instead of "video does not play". */
+ *  NSURLSession proxy dictionary does not apply to it. Media URLs are rewritten
+ *  to a loopback HTTP server inside this process, which fetches the bytes
+ *  through our proxied session. The counters make the report state exactly
+ *  where that chain breaks instead of "video does not play". */
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayHook(void);
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayRewrite(void);
-/** Delegate successfully attached to an asset's resource loader, and the
- *  player actually asked us for bytes. These two are separate on purpose:
- *  "rewritten but never asked" means AVFoundation never consulted us, which
- *  is a different bug from a failed download. */
+/** Local server state and requests it received. These are separate on purpose:
+ *  "rewritten but the server never saw a request" means the player never used
+ *  the rewritten asset, which is a different bug from a failed upstream fetch. */
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayAttach(BOOL verified);
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayServe(void);
 FOUNDATION_EXPORT void PPPLogRecordVideoRelayOK(void);

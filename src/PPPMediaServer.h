@@ -1,0 +1,31 @@
+#import <Foundation/Foundation.h>
+
+#ifndef PPPMediaServer_h
+#define PPPMediaServer_h
+
+NS_ASSUME_NONNULL_BEGIN
+
+/**
+ * A loopback HTTP server that lives inside the host app.
+ *
+ * Why it exists: AVFoundation never consults NSURLSession, so
+ * connectionProxyDictionary does not apply to video, and (measured on iOS
+ * 16.6.1 with the X app) it also never calls AVAssetResourceLoader for a
+ * custom-scheme AVURLAsset. A plain http://127.0.0.1 URL has neither problem:
+ * AVFoundation loads it with its normal HTTP stack, and every byte then comes
+ * from us, fetched through the injected proxy.
+ */
+FOUNDATION_EXPORT BOOL PPPMediaServerEnsureStarted(void);
+FOUNDATION_EXPORT uint16_t PPPMediaServerPort(void);
+FOUNDATION_EXPORT NSString *PPPMediaServerDescription(void);
+
+/** http(s) URL -> http://127.0.0.1:<port>/v/<base64url(origin)>. nil if not
+ *  applicable or the server cannot start. */
+FOUNDATION_EXPORT NSURL * _Nullable PPPMediaServerWrapURL(NSURL *origin);
+
+/** YES when the URL points at this server (used to avoid double wrapping). */
+FOUNDATION_EXPORT BOOL PPPMediaServerIsLocalURL(NSURL *url);
+
+NS_ASSUME_NONNULL_END
+
+#endif /* PPPMediaServer_h */
