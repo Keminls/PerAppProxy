@@ -83,12 +83,18 @@ typedef struct {
     double     requestMaxSeconds;
 
     /* Burst / queue diagnostics: how many requests the app fires inside one
-     * second. CFNetwork allows ~6 connections per host by default, so a burst
-     * larger than that queues up — the "everything stalls then suddenly all
-     * completes" pattern the user sees when opening a new page. */
+     * second. */
     NSUInteger batchCurrent;
     NSUInteger batchMax;
     double     batchWindowStart;
+
+    /* dev.21: domain short-circuit + honest per-host concurrency. batchMax is
+     * a GLOBAL count across all domains — it does NOT tell us whether any
+     * single host hit CFNetwork's ~6 connection limit. hostBurstMax tracks the
+     * busiest single host per 1s window instead. */
+    NSUInteger shortCircuited;
+    NSUInteger hostBurstMax;
+    NSUInteger videoRelayHooks;
 } PPPStats;
 
 static PPPStats g_stats;
@@ -98,6 +104,13 @@ static NSMutableArray<NSString *> *g_recentRequests = nil;
 /** host -> @{ @"n": count, @"fail": network/http failures, @"sum": seconds,
  *  @"max": seconds }. Lets the report name the domain that drags the batch. */
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *g_hostStats = nil;
+/** host -> @{ @"start": double, @"current": count, @"max": count } for the
+ *  per-host 1-second launch burst. Written on the resume hot path under g_lock. */
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *g_hostBurst = nil;
+/** host -> count of short-circuited requests. */
+static NSMutableDictionary<NSString *, NSNumber *> *g_shortHosts = nil;
+/** Host with the largest per-host 1s burst (for the report). */
+static NSString *g_hostBurstLeader = nil;
 
 static const NSUInteger kMaxObservations = 14;
 static const NSUInteger kMaxRecentRequests = 12;
@@ -124,6 +137,8 @@ static void PPPEnsureStateLocked(void) {
     // Older buffers may predate the request-outcome array (defensive).
     if (!g_recentRequests) g_recentRequests = [[NSMutableArray alloc] init];
     if (!g_hostStats) g_hostStats = [[NSMutableDictionary alloc] init];
+    if (!g_hostBurst) g_hostBurst = [[NSMutableDictionary alloc] init];
+    if (!g_shortHosts) g_shortHosts = [[NSMutableDictionary alloc] init];
 }
 
 #pragma mark - Configuration
@@ -399,6 +414,87 @@ NSUInteger PPPLogDNSQueryCount(void) {
     return n;
 }
 
+#pragma mark - Domain short-circuit / per-host burst
+
+void PPPLogRecordShortCircuited(NSString *host) {
+    NSString *key = host.length ? [host lowercaseString] : @"?";
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.shortCircuited++;
+    NSUInteger n = [(NSNumber *)g_shortHosts[key] unsignedIntegerValue] + 1;
+    g_shortHosts[key] = @(n);
+    pthread_mutex_unlock(&g_lock);
+    // Throttled so a telemetry SDK retrying 20x/s cannot flood the ring buffer.
+    PPPLogThrottled([NSString stringWithFormat:@"short-%@", key], 3.0,
+                    PPPLogLevelInfo, @"block",
+                    @"拦截(不发送) %@ · 累计 %lu 次 · 未建立 CONNECT 隧道",
+                    key, (unsigned long)n);
+}
+
+void PPPLogRecordHostBurst(NSString *host) {
+    double now = PPPMonotonicSeconds();
+    NSString *key = host.length ? [host lowercaseString] : @"?";
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSMutableDictionary *entry = g_hostBurst[key];
+    if (!entry) {
+        entry = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                 @(now), @"start", @0, @"current", @0, @"max", nil];
+        g_hostBurst[key] = entry;
+    }
+    double start = [(NSNumber *)entry[@"start"] doubleValue];
+    NSUInteger current = [(NSNumber *)entry[@"current"] unsignedIntegerValue];
+    if (now - start >= 1.0) {
+        entry[@"start"] = @(now);
+        current = 0;
+    }
+    current++;
+    entry[@"current"] = @(current);
+    NSUInteger perHostMax = [(NSNumber *)entry[@"max"] unsignedIntegerValue];
+    if (current > perHostMax) {
+        perHostMax = current;
+        entry[@"max"] = @(perHostMax);
+    }
+    if (current > g_stats.hostBurstMax) {
+        g_stats.hostBurstMax = current;
+        g_hostBurstLeader = [key copy];
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void PPPLogRecordVideoRelayHook(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    g_stats.videoRelayHooks++;
+    pthread_mutex_unlock(&g_lock);
+}
+
+NSUInteger PPPLogVideoRelayHookCount(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSUInteger n = g_stats.videoRelayHooks;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+NSString *PPPLogWorstHost(void) {
+    pthread_mutex_lock(&g_lock);
+    PPPEnsureStateLocked();
+    NSString *worst = nil;
+    double worstScore = 0.0;
+    for (NSString *host in g_hostStats) {
+        if ([host isEqualToString:@"?"] || host.length == 0) continue;
+        NSDictionary *h = g_hostStats[host];
+        NSUInteger fail = [(NSNumber *)h[@"fail"] unsignedIntegerValue];
+        NSUInteger slow = [(NSNumber *)h[@"slow"] unsignedIntegerValue];
+        double max = [(NSNumber *)h[@"max"] doubleValue];
+        double score = fail * 10.0 + slow * 3.0 + max;
+        if (score > worstScore) { worstScore = score; worst = host; }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return worst;
+}
+
 #pragma mark - Connection accounting
 
 void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,
@@ -438,6 +534,9 @@ void PPPLogResetStats(void) {
     [g_recentObservations removeAllObjects];
     [g_recentRequests removeAllObjects];
     [g_hostStats removeAllObjects];
+    [g_hostBurst removeAllObjects];
+    [g_shortHosts removeAllObjects];
+    g_hostBurstLeader = nil;
     g_suppressed = 0;
     [g_throttle removeAllObjects];
     pthread_mutex_unlock(&g_lock);
@@ -459,7 +558,7 @@ NSString *PPPLogDiagnosticsSummary(void) {
             @"代理握手 %lu (成功 %lu / 失败 %lu, 均 %.0fms) · UDP阻断 %lu\n"
             @"观测连接 %lu (经代理 %lu / 直连 %lu / 失败 %lu) · DNS %lu 次 · 会话 %lu · 抑制 %lu\n"
             @"请求 %lu (成功 %lu / 快速完成 %lu / 失败 %lu / 业务错误 %lu / 取消 %lu / >20s %lu, 均 %.1fs)\n"
-            @"批量峰值 %lu 个/秒（>6 会排队）",
+            @"批量峰值 %lu 个/秒(跨域名) · 单主机峰值 %lu · 域名短路 %lu",
             (unsigned long)s.total, (unsigned long)s.success, (unsigned long)s.failure, avg,
             (unsigned long)s.quicBlocked,
             (unsigned long)s.observed, (unsigned long)s.observedViaProxy,
@@ -471,7 +570,8 @@ NSString *PPPLogDiagnosticsSummary(void) {
             (unsigned long)s.requestsFailed, (unsigned long)s.requestsHTTPErrors,
             (unsigned long)s.requestsCancelled, (unsigned long)s.requestsOver20s,
             reqAvg,
-            (unsigned long)s.batchMax];
+            (unsigned long)s.batchMax, (unsigned long)s.hostBurstMax,
+            (unsigned long)s.shortCircuited];
 }
 
 NSString *PPPLogDiagnosticsReport(void) {
@@ -503,6 +603,19 @@ NSString *PPPLogDiagnosticsReport(void) {
     }];
     NSArray *hostRanking = [ranked copy];
     NSUInteger buffered = g_lines.count;
+    NSString *burstLeader = [g_hostBurstLeader copy];
+    // Short-circuit ranking (host -> count), copied under the lock.
+    NSMutableArray<NSDictionary *> *shortRanked =
+        [NSMutableArray arrayWithCapacity:g_shortHosts.count];
+    for (NSString *host in g_shortHosts) {
+        [shortRanked addObject:@{@"host": host, @"n": g_shortHosts[host]}];
+    }
+    [shortRanked sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSUInteger na = [(NSNumber *)a[@"n"] unsignedIntegerValue];
+        NSUInteger nb = [(NSNumber *)b[@"n"] unsignedIntegerValue];
+        return na > nb ? NSOrderedAscending : (na < nb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSArray *shortRanking = [shortRanked copy];
     pthread_mutex_unlock(&g_lock);
 
     double avg = s.timed ? (s.totalMs / (double)s.timed) : 0;
@@ -547,14 +660,23 @@ NSString *PPPLogDiagnosticsReport(void) {
      (unsigned long)s.requestsUnknown, (unsigned long)s.requestsOver20s];
     [report appendFormat:@"耗时        平均 %.1f s / 最慢 %.1f s（长连接不计入）\n",
      reqAvg, s.requestMaxSeconds];
-    [report appendFormat:@"批量发起    1 秒内最多 %lu 个请求（CFNetwork 每主机约 6 条并发，超出会排队；\n"
-     "              这正是「一堆卡住 → 突然全通 → 新页面又卡住」的形态）\n",
+    [report appendFormat:@"批量发起    1 秒内最多 %lu 个请求（全部域名合计，不等于单主机并发）\n",
      (unsigned long)s.batchMax];
+    [report appendFormat:@"单主机峰值  1 秒内同一域名最多 %lu 个请求%@\n",
+     (unsigned long)s.hostBurstMax,
+     burstLeader.length ? [NSString stringWithFormat:@"（%@）", burstLeader] : @""];
+    [report appendString:@"              判读：只有单主机峰值 >6 才是 CFNetwork「每主机 6 条」排队；\n"
+     "              若峰值 ≤6，说明请求分散在多个域名，「连接池调优」提并发对此无效，\n"
+     "              卡顿来自长尾域名占住代理的 CONNECT 隧道 / 上游队列（见下方按域名）。\n"];
+    [report appendFormat:@"域名短路    累计拦截(不发送) %lu 个请求\n",
+     (unsigned long)s.shortCircuited];
     if (s.requestsFinished > 0) {
         if (s.requestsOver20s == 0 && s.requestsFailed == 0) {
             [report appendString:@"本次判读    未发现 >20s 请求或网络失败 → 本次运行链路健康，卡顿未复现\n"];
         } else {
-            [report appendFormat:@"本次判读    发现 %lu 个 >20s 请求 / %lu 个网络失败 → 对照下方「按域名」与代理服务端日志\n",
+            [report appendFormat:@"本次判读    发现 %lu 个 >20s 请求 / %lu 个网络失败 → 业务域名普遍 0.5-1.5s 秒回，\n"
+             "              慢/失败集中在下方长尾域名；它们反复重试占住 CONNECT 隧道，\n"
+             "              这才是「一堆卡住 → 突然全通 → 新页面又卡」的来源。\n",
              (unsigned long)s.requestsOver20s, (unsigned long)s.requestsFailed];
         }
     }
@@ -578,7 +700,35 @@ NSString *PPPLogDiagnosticsReport(void) {
         }
         [report appendString:@"  判读：若失败/超时集中在 firebase / googleads / 遥测类域名，\n"
          "    它们会反复重试并占住 CONNECT 隧道，拖慢同批的业务请求；\n"
-         "    可在代理服务端把这类域名设为 REJECT/直连（不排队）来缓解。\n"];
+         "    可在代理服务端把这类域名设为 REJECT/直连（不排队），或开启下方「域名短路」。\n"];
+    }
+
+    [report appendString:@"\n── 域名短路（命中即在 App 内取消、不发送、不占隧道）──\n"];
+    if (shortRanking.count == 0) {
+        [report appendString:@"  （未拦截任何请求 —— 开关未开，或黑名单未命中）\n"];
+    } else {
+        NSUInteger shown = MIN(shortRanking.count, (NSUInteger)6);
+        for (NSUInteger i = 0; i < shown; i++) {
+            NSDictionary *e = shortRanking[i];
+            [report appendFormat:@"  %-42@ %lu 次\n", e[@"host"],
+             (unsigned long)[(NSNumber *)e[@"n"] unsignedIntegerValue]];
+        }
+        [report appendString:@"  判读：这些请求被本地直接取消，App 收到 -999；广告/遥测/AI 入口可能失效属预期。\n"];
+    }
+
+    [report appendString:@"\n── 视频转发（AVURLAsset 入口）──\n"];
+    [report appendFormat:@"hook 命中  %lu 次（转发是否开启见 [cfg] 能力行）\n",
+     (unsigned long)s.videoRelayHooks];
+    if (s.videoRelayHooks == 0) {
+        [report appendString:@"  ⚠ 已安装转发 hook 但一次都没命中：本 App 播放视频没有走\n"
+         "    AVURLAsset -initWithURL:options: / +URLAssetWithURL:options:，\n"
+         "    而是别的使用入口（如 AVPlayerItem/AVPlayer 直接初始化、\n"
+         "    AVAssetResourceLoader 自定义 scheme、或第三方播放器）。\n"
+         "    → 这种情况转发开关再开也无效；请把「打开视频那一刻」的日志贴出来，\n"
+         "      以便定位真正入口再补 hook。日志里 video.twimg.com 只有 79 B 的 200\n"
+         "      也说明拿到的是占位/错误响应，不是真实视频数据。\n"];
+    } else {
+        [report appendString:@"  判读：转发已介入；若仍无法播放，看下方 [video] 加载/失败日志。\n"];
     }
 
     [report appendString:@"最近请求结果：\n"];

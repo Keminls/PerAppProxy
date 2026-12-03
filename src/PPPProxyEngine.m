@@ -240,6 +240,30 @@ static void PPPFinishRequest(NSURLSessionTask *task, NSString *method, NSString 
 @implementation NSURLSessionTask (PPPRequestWatchdog)
 
 - (void)ppp_resume {
+    // dev.21: short-circuit BEFORE the original -resume. A matched request is
+    // cancelled while still suspended, so it never opens an HTTP CONNECT
+    // tunnel and never occupies a slot in the proxy's upstream queue. This is
+    // independent of the observation switch: it is a functional feature, not
+    // diagnostics. Everything is @try/@catch guarded — on any exception we
+    // fall through to the original -resume so the app behaves normally.
+    @try {
+        PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
+        if (cfg.enabled && cfg.requestBlockEnabled && cfg.blockedHostPatterns.count) {
+            NSURLRequest *request = self.originalRequest ?: self.currentRequest;
+            NSString *host = request.URL.host;
+            if (host.length) {
+                NSString *lower = [host lowercaseString];
+                for (NSString *pattern in cfg.blockedHostPatterns) {
+                    if ([lower containsString:pattern]) {
+                        PPPLogRecordShortCircuited(host);
+                        [self cancel];   // completion handler receives -999
+                        return;          // do NOT call the original -resume
+                    }
+                }
+            }
+        }
+    } @catch (NSException *exception) { (void)exception; }
+
     [self ppp_resume];  // swizzled -> original implementation
 
     if (![PPPRuntimeConfig current].observationEnabled) return;
@@ -248,6 +272,11 @@ static void PPPFinishRequest(NSURLSessionTask *task, NSString *method, NSString 
         NSString *host = request.URL.host;
         if (!host.length) return;
         NSString *method = request.HTTPMethod ?: @"GET";
+
+        // dev.21: per-host 1s burst, measured BEFORE sampling. The 3s gate
+        // below would discard most same-host requests and make a per-host
+        // concurrency number meaningless.
+        PPPLogRecordHostBurst(host);
 
         // One tracked request per host+method per 3s keeps the hot path cheap.
         if (!PPPLogShouldSample([NSString stringWithFormat:@"req-%@-%@", method, host], 3.0)) {

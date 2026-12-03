@@ -92,6 +92,27 @@ FOUNDATION_EXPORT void PPPLogRecordRequestFinished(NSString *host, NSString *met
 FOUNDATION_EXPORT NSUInteger PPPLogObservedConnectCount(void);
 FOUNDATION_EXPORT NSUInteger PPPLogDNSQueryCount(void);
 
+#pragma mark - Domain short-circuit / per-host burst
+
+/** A request was cancelled before -resume by the domain blocklist, so it never
+ *  opened an HTTP CONNECT tunnel. Called on the resume hot path. */
+FOUNDATION_EXPORT void PPPLogRecordShortCircuited(NSString *host);
+
+/** Count one request launch for `host` inside a 1-second window, BEFORE the
+ *  watchdog's per-host+method sampling. Lets the report state honestly whether
+ *  CFNetwork's ~6 connections-per-host limit was actually hit. */
+FOUNDATION_EXPORT void PPPLogRecordHostBurst(NSString *host);
+
+/** Weighted-worst host of the current run (fail*10 + slow*3 + max seconds),
+ *  or nil. Used to auto-pick the Ping comparison target instead of a fast
+ *  domain that yields a false negative. */
+FOUNDATION_EXPORT NSString * _Nullable PPPLogWorstHost(void);
+
+/** Count one AVURLAsset initialiser intercepted by the video relay. 0 means
+ *  the app never uses the hooked entry points, so video cannot be relayed. */
+FOUNDATION_EXPORT void PPPLogRecordVideoRelayHook(void);
+FOUNDATION_EXPORT NSUInteger PPPLogVideoRelayHookCount(void);
+
 #pragma mark - Connection accounting
 
 FOUNDATION_EXPORT void PPPLogRecordConnection(NSString *endpoint, BOOL proxied, BOOL success,

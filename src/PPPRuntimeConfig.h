@@ -33,6 +33,10 @@ FOUNDATION_EXPORT NSDictionary * _Nullable PPPProxyDictionaryForProfile(PPPProxy
 @property (nonatomic, readonly) BOOL observationEnabled;
 @property (nonatomic, readonly) BOOL videoRelayEnabled;
 @property (nonatomic, readonly) BOOL connectionTuningEnabled;
+@property (nonatomic, readonly) BOOL requestBlockEnabled;
+/** Pre-parsed, lowercased host fragments; immutable so -resume can read it
+ *  from any thread without a lock or mutation. */
+@property (nonatomic, readonly, copy) NSArray<NSString *> *blockedHostPatterns;
 
 @property (nonatomic, readonly) BOOL proxyValid;
 @property (nonatomic, readonly) PPPProxyType proxyType;

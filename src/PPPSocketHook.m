@@ -854,7 +854,20 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile, NSString *probeHost,
     // Never let the probe touch the mutable profile owned by the main thread.
     PPPProxyProfile *p = [PPPProxyProfile profileWithDictionary:[profile dictionaryValue]];
     NSString *baseline = kProbeHostname;   // fixed: www.google.com
-    NSString *compare  = PPPTrimmedHost(probeHost, baseline);
+    // dev.21: an empty (or legacy "api.twitter.com") comparison target used to
+    // probe the FASTEST domain, producing two false-negative reports. Auto-pick
+    // the worst host from this run's diagnostics instead.
+    NSString *rawProbe = probeHost;
+    BOOL autoPick = rawProbe.length == 0 ||
+                    [rawProbe caseInsensitiveCompare:@"api.twitter.com"] == NSOrderedSame;
+    NSString *compare = baseline;
+    if (autoPick) {
+        NSString * _Nullable worst = PPPLogWorstHost();
+        if (worst.length) compare = PPPTrimmedHost(worst, baseline);
+    } else {
+        compare = PPPTrimmedHost(rawProbe, baseline);
+    }
+    BOOL compareIsAuto = autoPick && compare.length;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
@@ -888,7 +901,8 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile, NSString *probeHost,
                             @"[基准] %@ %@ → %@ %@", p.typeName, address, baseline, baseText);
                 if (!same) {
                     PPPLogWrite(cmpFail ? PPPLogLevelWarning : PPPLogLevelInfo, @"ping",
-                                @"[对照] %@ %@ → %@ %@", p.typeName, address, target, cmpText);
+                                @"[对照] %@ %@ → %@ %@%@", p.typeName, address, target, cmpText,
+                                compareIsAuto ? @" [自动选取本次最慢/失败最多域名]" : @"");
 
                     NSString *verdict;
                     if (cmpFail && !baseFail) {
@@ -908,7 +922,7 @@ void PPPMeasureProxyLatency(PPPProxyProfile *profile, NSString *probeHost,
                                 @"差异 %lld ms，对照 %@ 明显更慢 → 优先检查代理服务端对该域名的分流规则 / 节点",
                                 diff, target]
                             : [NSString stringWithFormat:
-                                @"两者都很快（差 %lld ms）→ 仅说明 CONNECT 隧道握手正常。Ping 不测请求往返，也不代表 %@ 不卡：请把「对照域名」改成诊断报告里失败/最慢的那个域名（如 grok.com / app-analytics-services.com）再测",
+                                @"两者都很快（差 %lld ms）→ 仅说明 CONNECT 隧道握手正常。Ping 只测隧道握手，不测代理服务端连上游的耗时，所以 %@ 即便 20s+ 才返回也可能显示很快；请以诊断报告「按域名排行」为准，并开启「域名短路」把这些长尾请求在 App 内直接取消",
                                 diff, target];
                     }
                     PPPLogWrite(PPPLogLevelInfo, @"ping",

@@ -61,6 +61,8 @@ NSDictionary *PPPProxyDictionaryForProfile(PPPProxyProfile *p, BOOL enabled) {
 @property (nonatomic, readwrite) BOOL observationEnabled;
 @property (nonatomic, readwrite) BOOL videoRelayEnabled;
 @property (nonatomic, readwrite) BOOL connectionTuningEnabled;
+@property (nonatomic, readwrite) BOOL requestBlockEnabled;
+@property (nonatomic, readwrite, copy) NSArray<NSString *> *blockedHostPatterns;
 @property (nonatomic, readwrite) BOOL proxyValid;
 @property (nonatomic, readwrite) PPPProxyType proxyType;
 @property (nonatomic, readwrite, copy) NSString *host;
@@ -75,6 +77,22 @@ static PPPRuntimeConfig *g_config = nil;
 static NSString *g_lastProxySignature = nil;
 static BOOL g_lastPublishChanged = NO;
 
+/** Split "a.com, b.com\nc.com" into lowercased, trimmed, non-empty fragments.
+ *  Runs on publish (main thread) only; the result is copied into an immutable
+ *  snapshot so -resume never parses or mutates it. */
+static NSArray<NSString *> *PPPParseBlockedHosts(NSString *raw) {
+    if (!raw.length) return @[];
+    NSArray *parts = [raw componentsSeparatedByCharactersInSet:
+                      [NSCharacterSet characterSetWithCharactersInString:@",;\n\r\t "]];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *part in parts) {
+        NSString *t = [[part lowercaseString] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length >= 3) [out addObject:t];
+    }
+    return [out copy];
+}
+
 @implementation PPPRuntimeConfig
 
 - (instancetype)initEmpty {
@@ -86,6 +104,8 @@ static BOOL g_lastPublishChanged = NO;
         _observationEnabled = YES;
         _videoRelayEnabled = NO;
         _connectionTuningEnabled = NO;
+        _requestBlockEnabled = NO;
+        _blockedHostPatterns = @[];
         _proxyValid = NO;
         _proxyType = PPPProxyTypeSOCKS5;
         _host = @"";
@@ -135,6 +155,8 @@ static BOOL g_lastPublishChanged = NO;
     fresh.observationEnabled = settings.observationEnabled;
     fresh.videoRelayEnabled = settings.videoRelayEnabled;
     fresh.connectionTuningEnabled = settings.connectionTuningEnabled;
+    fresh.requestBlockEnabled = settings.requestBlockEnabled;
+    fresh.blockedHostPatterns = PPPParseBlockedHosts(settings.blockedHosts);
     fresh.proxyType         = profile.type;
     fresh.host              = [profile.host stringByTrimmingCharactersInSet:
                                [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
@@ -172,14 +194,18 @@ static BOOL g_lastPublishChanged = NO;
                 PPPNameForProxyType(fresh.proxyType), fresh.host,
                 (long)fresh.port, fresh.proxyValid);
     PPPLogWrite(PPPLogLevelInfo, @"cfg",
-                @"能力: TCP代理=%@ QUIC阻断=%@ DNS=%@ 观测=%@ 视频转发=%@ 连接池调优=%@ verbose=%d",
+                @"能力: TCP代理=%@ QUIC阻断=%@ DNS=%@ 观测=%@ 视频转发=%@ 连接池调优=%@ 域名短路=%@ verbose=%d",
                 (fresh.enabled && fresh.socketHookEnabled) ? @"开" : @"关",
                 (fresh.enabled && fresh.blockQUIC) ? @"开" : @"关",
                 (fresh.enabled && fresh.socketHookEnabled)
                     ? @"代理远端(域名还原)" : @"本机(CFNetwork)",
                 fresh.observationEnabled ? @"开" : @"关",
                 fresh.videoRelayEnabled ? @"开" : @"关",
-                fresh.connectionTuningEnabled ? @"开" : @"关", fresh.verboseLogging);
+                fresh.connectionTuningEnabled ? @"开" : @"关",
+                (fresh.enabled && fresh.requestBlockEnabled)
+                    ? [NSString stringWithFormat:@"开(%lu条)",
+                       (unsigned long)fresh.blockedHostPatterns.count] : @"关",
+                fresh.verboseLogging);
     if (fresh.enabled && fresh.proxyType == PPPProxyTypeSOCKS5 &&
         !fresh.socketHookEnabled) {
         PPPLogWrite(PPPLogLevelWarning, @"cfg",

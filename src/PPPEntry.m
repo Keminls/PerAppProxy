@@ -41,13 +41,14 @@ static void PPPInitialize(void) {
 
             PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
             PPPLogWrite(PPPLogLevelInfo, @"init",
-                        @"PerAppProxy %@ ready | enabled=%d socket=%d quic=%d type=%@ %@:%ld | TCP代理=%@ QUIC阻断=%@ DNS=%@",
+                        @"PerAppProxy %@ ready | enabled=%d socket=%d quic=%d type=%@ %@:%ld | TCP代理=%@ QUIC阻断=%@ DNS=%@ 域名短路=%@",
                         PPPFullVersionString(), cfg.enabled, cfg.socketHookEnabled, cfg.blockQUIC,
                         PPPNameForProxyType(cfg.proxyType), cfg.host, (long)cfg.port,
                         (cfg.enabled && cfg.socketHookEnabled) ? @"开" : @"关",
                         (cfg.enabled && cfg.blockQUIC) ? @"开" : @"关",
                         (cfg.enabled && cfg.socketHookEnabled)
-                            ? @"代理远端(域名还原)" : @"本机(CFNetwork)");
+                            ? @"代理远端(域名还原)" : @"本机(CFNetwork)",
+                        (cfg.enabled && cfg.requestBlockEnabled) ? @"开" : @"关");
 
             dispatch_async(dispatch_get_main_queue(), ^{
                 @try {

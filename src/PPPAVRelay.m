@@ -329,6 +329,7 @@ static void PPPAVMarkAsset(AVURLAsset *asset, NSURL *original) {
 
 - (instancetype)pppav_initWithURL:(NSURL *)URL
                           options:(NSDictionary<NSString *, id> *)options {
+    PPPLogRecordVideoRelayHook();
     PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
     // The hooks stay installed for the process lifetime. Re-check the switch
     // on EVERY asset: if the user turns it off later, a rewritten URL with no
@@ -342,6 +343,7 @@ static void PPPAVMarkAsset(AVURLAsset *asset, NSURL *original) {
 
 + (instancetype)pppav_URLAssetWithURL:(NSURL *)URL
                               options:(NSDictionary<NSString *, id> *)options {
+    PPPLogRecordVideoRelayHook();
     PPPRuntimeConfig *cfg = [PPPRuntimeConfig current];
     BOOL relay = (cfg.videoRelayEnabled && cfg.proxyDictionary != nil);
     NSURL *rewritten = relay ? PPPAVRewriteURL(URL) : nil;

@@ -50,6 +50,15 @@ FOUNDATION_EXPORT NSString *PPPNameForProxyType(PPPProxyType type);
  *  proxy, slow/failing telemetry domains occupy tunnels and everything behind
  *  them queues up. Default OFF — changes no behaviour unless enabled. */
 @property (nonatomic, assign) BOOL connectionTuningEnabled;
+/** Experimental: fail requests to known slow telemetry / ad / AI domains
+ *  BEFORE they are sent. Checked in -[NSURLSessionTask resume], so a matched
+ *  request never opens an HTTP CONNECT tunnel or occupies a slot in the
+ *  proxy's upstream queue. This — not the per-host connection pool — is what
+ *  addresses the "a batch stalls then everything completes at once" pattern.
+ *  Default OFF; editable comma-separated host list. */
+@property (nonatomic, assign) BOOL requestBlockEnabled;
+/** Comma / newline separated lowercase host fragments (substring match). */
+@property (nonatomic, copy)   NSString *blockedHosts;
 @property (nonatomic, assign) BOOL verboseLogging;     // record per-connection Debug/Trace lines
 @property (nonatomic, assign) BOOL observationEnabled; // passive connect/DNS/request watchdog (toggle off after debugging)
 /** Second CONNECT target for the latency probe. Baseline is fixed to www.google.com.
