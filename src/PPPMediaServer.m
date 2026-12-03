@@ -442,6 +442,17 @@ static BOOL PPMIsPlaylist(NSString *contentType, NSString *path) {
         NSString *declared = PPMHeaderValue(http, @"Content-Length");
         self.declaredLength = declared.length ? [declared longLongValue] : -1;
 
+        // NSURLSession hands us a decoded body. If the origin compressed it
+        // anyway (ignoring our Accept-Encoding: identity), the upstream
+        // Content-Length counts bytes we will never send, so promising it to
+        // the player would truncate or hang the response. Drop the header and
+        // let the connection close delimit the body instead.
+        NSString *encoding = PPMHeaderValue(http, @"Content-Encoding");
+        if (encoding.length &&
+            [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame) {
+            self.declaredLength = -1;
+        }
+
         self.playlist = (!self.headOnly && self.status == 200 &&
                          PPMIsPlaylist(self.contentType, self.origin.path));
         if (self.playlist) {
